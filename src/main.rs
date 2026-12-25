@@ -1,1599 +1,2783 @@
-use eframe::egui;
-use rayon::prelude::*;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use eframe::egui::{self, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use rfd::FileDialog;
+use rodio::{Decoder, OutputStream, Sink};
+use serde_json::{json, Value};
+use std::convert::TryFrom;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Single, Dual }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mapping { AccurateRanges, Adaptive, SmartBalance, SniffPlacement, MoreAccurate, Jordans }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Style { Classic, Stream, ChordFriendly, Midi2PsychMapping, Midi2PsychExact, Sniff, MoreAccurate, Jordans }
-impl Style {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Classic => "Classic",
-            Self::Stream => "Stream",
-            Self::ChordFriendly => "Chord-friendly",
-            Self::Midi2PsychMapping => "Midi2Psych Mapping (legacy)",
-            Self::Midi2PsychExact => "MIDI2Psych Exact",
-            Self::Sniff => "SNIFF",
-            Self::MoreAccurate => "More Accurate",
-            Self::Jordans => "Jordans Playstyle",
+const GRID_ZOOM_VALUES: [f32; 17] = [0.25, 0.50, 0.75, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 192.0];
+const CAMERA_ZOOM_VALUES: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+// This is a materialization threshold, not a chart-size limit. Requests above it
+// Materialize individual Note objects only for modest spam requests so each
+// note stays directly editable. Larger requests (e.g. 64M density × 15 rows ≈
+// ~1B events) are stored as compact symbolic patterns. That keeps RAM and
+// frame time flat even when note transparency is 0 — walking a billion real
+// Note structs every frame is what caused the lag.
+const MATERIALIZE_NOTE_THRESHOLD: usize = 1_000_000;
+const MAX_COMPRESSED_PATTERN_ROWS: usize = 4_096;
+// Accept extremely large finite densities while protecting the editor from
+// malformed inputs that would ask it to construct gigantic decimal strings.
+const MAX_DENSITY_DECIMAL_EXPONENT: usize = 100_000;
+const MAX_UNDO_STEPS: usize = 32;
+
+#[derive(Clone, Debug, Default)]
+struct Note {
+    time_ms: f64, // section-relative strum time
+    lane: usize,
+    sustain_ms: f64,
+}
+
+/// A symbolic spam region. `density` is an exact decimal integer, so it can
+/// represent values vastly larger than machine integers without allocating one
+/// Note per event.
+#[derive(Clone, Debug)]
+struct CompressedSpamPattern {
+    section_index: usize,
+    start_ms: f64,
+    row_step_ms: f64,
+    rows: usize,
+    // Exact density integer, represented as decimal text rather than a machine integer.
+    density: String,
+    // Actual duration in pattern rows; may be fractional for partial-strength spam.
+    strength_rows: f64,
+    // Exact number of events per lane represented by this pattern.
+    // This avoids rounding huge decimal densities through f64.
+    note_count_per_lane: String,
+    lane_from: usize,
+    lane_to: usize,
+}
+
+impl CompressedSpamPattern {
+    fn end_ms(&self) -> f64 {
+        self.start_ms + self.row_step_ms * self.strength_rows
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Section {
+    length_in_steps: usize,
+    must_hit_section: bool,
+    notes: Vec<Note>,
+}
+impl Default for Section {
+    fn default() -> Self { Self { length_in_steps: 16, must_hit_section: false, notes: Vec::new() } }
+}
+
+/// Stage metadata stored with a chart. The editor currently edits the stage
+/// configuration and character anchors; loading/rendering external stage assets
+/// is intentionally separate from chart metadata.
+#[derive(Clone, Debug, PartialEq)]
+struct StageData {
+    name: String,
+    directory: String,
+    default_zoom: f64,
+    camera_speed: f64,
+    is_pixel_stage: bool,
+    gf_x: f64,
+    gf_y: f64,
+    dad_x: f64,
+    dad_y: f64,
+    bf_x: f64,
+    bf_y: f64,
+}
+impl Default for StageData {
+    fn default() -> Self {
+        Self {
+            name: "stage".into(), directory: String::new(), default_zoom: 0.9,
+            camera_speed: 1.0, is_pixel_stage: false,
+            gf_x: 400.0, gf_y: 130.0, dad_x: 100.0, dad_y: 100.0,
+            bf_x: 770.0, bf_y: 100.0,
         }
     }
 }
+
+#[derive(Clone, Debug)]
+struct SongData {
+    song: String,
+    bpm: f64,
+    needs_voices: bool,
+    player1: String,
+    player2: String,
+    gf_version: String,
+    speed: f64,
+    mania: usize, // total lanes (1K..32K per side => 2..64)
+    stage: StageData,
+    audio_file_path: String,
+    notes: Vec<Section>,
+    compressed_patterns: Vec<CompressedSpamPattern>,
+}
+impl Default for SongData {
+    fn default() -> Self {
+        Self { song: "Test".into(), bpm: 150.0, needs_voices: true, player1: "bf".into(), player2: "dad".into(), gf_version: "gf".into(), speed: 1.6, mania: 8, stage: StageData::default(), audio_file_path: String::new(), notes: vec![Section::default()], compressed_patterns: Vec::new() }
+    }
+}
+
 #[derive(Clone)]
-struct Note {
-    ms: f64,
-    end_ms: f64,
-    pitch: u8,
-    channel: u8,
-    track: u32,
-    player_two: bool,
-}
-#[derive(Default)]
-struct MidiInfo { notes: Vec<Note>, note_count: usize, bpm: f64, tracks: usize, duration: f64 }
+struct SectionClipboard { section: Section }
+#[derive(Clone)]
+struct AllClipboard { sections: Vec<Section> }
 
-fn stream_skip<R: Seek>(reader: &mut R, bytes: u64) -> Result<(), String> {
-    let offset = i64::try_from(bytes).map_err(|_| "MIDI chunk is too large to seek on this platform.".to_string())?;
-    reader.seek(SeekFrom::Current(offset))
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't skip MIDI chunk data: {e}"))
+/// Undo snapshots store the chart data, not audio playback or view preferences.
+/// Compressed spam patterns remain cheap to snapshot even when they represent
+/// values such as 10^100000 notes.
+#[derive(Clone)]
+struct EditorSnapshot {
+    song: SongData,
+    current_section: usize,
+    selected_note: Option<usize>,
 }
 
-fn read_track_byte<R: Read>(reader: &mut R, remaining: &mut u64) -> Result<u8, String> {
-    if *remaining == 0 {
-        return Err("Malformed MIDI: a track event extends past its declared track length.".into());
+struct ChartEditor {
+    song: SongData,
+    current_section: usize,
+    selected_note: Option<usize>,
+    tab: String,
+    grid_zoom_index: usize,
+    camera_zoom_index: usize,
+    camera_x_offset: f32,
+    scroll_row_offset: f32,
+    status: String,
+    is_playing: bool,
+    position_steps: f64,
+    last_update: Instant,
+    playback_rate: f64,
+    show_grid: bool,
+    disable_autoscroll: bool,
+    metronome_enabled: bool,
+    save_undos: bool,
+    note_opacity: f32,
+    low_latency_grid: bool,
+    sustain_ms: f64,
+    note_type: String,
+    spam_density_text: String,
+    spam_strength: f64,
+    spam_lane_from: usize,
+    spam_lane_to: usize,
+    ez_spam: bool,
+    copied_note: Option<Note>,
+    copied_section: Option<SectionClipboard>,
+    copied_all: Option<AllClipboard>,
+    song_credit: String,
+    credit_icon: String,
+    disable_note_rgb: bool,
+    event_type: String,
+    event_value1: String,
+    event_value2: String,
+    events: Vec<(String, String, String)>,
+    audio_stream: Option<OutputStream>,
+    audio_sink: Option<Sink>,
+    audio_error: String,
+    show_remove_dialog: bool,
+    remove_mode: usize,
+    remove_lane_from: usize,
+    remove_lane_to: usize,
+    remove_before_ms: f64,
+    remove_note_count_input: String,
+    textures: Vec<egui::TextureHandle>,
+    undo_stack: Vec<EditorSnapshot>,
+    redo_stack: Vec<EditorSnapshot>,
+}
+
+/// Return the distance from a pointer row to a note's head center when the
+/// pointer falls within the note head or its sustain tail. The editor draws
+/// notes at their exact stored time, so hit-testing must use that same position
+/// rather than a snapped grid cell.
+fn note_hit_distance(note: &Note, lane: usize, pointer_row: f64, step_ms: f64) -> Option<f64> {
+    if note.lane != lane
+        || !pointer_row.is_finite()
+        || !step_ms.is_finite()
+        || step_ms <= 0.0
+        || !note.time_ms.is_finite()
+    {
+        return None;
     }
-    let mut byte = [0u8; 1];
-    reader.read_exact(&mut byte)
-        .map_err(|_| "Malformed MIDI: unexpected end of file inside a track.".to_string())?;
-    *remaining -= 1;
-    Ok(byte[0])
+
+    let note_row = note.time_ms / step_ms;
+    let sustain_rows = if note.sustain_ms.is_finite() {
+        (note.sustain_ms / step_ms).max(0.0)
+    } else {
+        0.0
+    };
+    // Note heads occupy one visual row. Sustains extend the hit area downward
+    // to match the tail drawn by the renderer. A little slack helps at edges.
+    let hit_end_row = note_row + sustain_rows.max(1.0);
+    let edge_slack = 0.04;
+    if pointer_row < note_row - edge_slack || pointer_row > hit_end_row + edge_slack {
+        return None;
+    }
+
+    Some((pointer_row - (note_row + 0.5)).abs())
 }
 
-fn read_track_data<R: Read>(reader: &mut R, remaining: &mut u64, out: &mut [u8]) -> Result<(), String> {
-    if out.len() as u64 > *remaining {
-        return Err("Malformed MIDI: an event's data exceeds its track length.".into());
-    }
-    reader.read_exact(out)
-        .map_err(|_| "Malformed MIDI: unexpected end of file inside a track.".to_string())?;
-    *remaining -= out.len() as u64;
-    Ok(())
-}
+impl ChartEditor {
+    fn new(ctx: &egui::Context) -> Self {
+        // Dark graphite theme: charcoal panels, slightly lighter controls, and
+        // readable cool-gray text throughout the editor.
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(45, 48, 52);
+        visuals.window_fill = Color32::from_rgb(48, 51, 55);
+        visuals.extreme_bg_color = Color32::from_rgb(31, 33, 36);
+        visuals.faint_bg_color = Color32::from_rgb(56, 59, 63);
+        visuals.code_bg_color = Color32::from_rgb(36, 38, 41);
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(72, 76, 81));
+        visuals.selection.bg_fill = Color32::from_rgb(65, 91, 109);
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(137, 184, 210));
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(45, 48, 52);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(65, 69, 74));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 61, 66);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(78, 83, 89));
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(72, 77, 83);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(106, 115, 124));
+        visuals.widgets.active.bg_fill = Color32::from_rgb(62, 79, 90);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(130, 173, 197));
+        visuals.widgets.open.bg_fill = Color32::from_rgb(53, 57, 62);
+        ctx.set_visuals(visuals);
 
-fn skip_track_bytes<R: Read>(reader: &mut R, remaining: &mut u64, mut bytes: u64) -> Result<(), String> {
-    if bytes > *remaining {
-        return Err("Malformed MIDI: an event's data exceeds its track length.".into());
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+        style.spacing.button_padding = Vec2::new(7.0, 3.0);
+        style.visuals.override_text_color = Some(Color32::from_rgb(225, 228, 232));
+        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(12.0));
+        style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(12.0));
+        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
+        ctx.set_style(style);
+        let textures = load_textures(ctx);
+        Self {
+            textures,
+            song: SongData::default(), current_section: 0, selected_note: None, tab: "Charting".into(),
+            grid_zoom_index: 0, camera_zoom_index: 3, camera_x_offset: 0.0, scroll_row_offset: 0.0,
+            status: "Ready. Left-click adds a tap note; right-click deletes one.".into(), is_playing: false,
+            position_steps: 0.0, last_update: Instant::now(), playback_rate: 1.0,
+            show_grid: true, disable_autoscroll: false, metronome_enabled: false, save_undos: true,
+            note_opacity: 1.0, low_latency_grid: false, sustain_ms: 0.0, note_type: "Default".into(),
+            spam_density_text: "1".into(), spam_strength: 1.0, spam_lane_from: 0, spam_lane_to: 7, ez_spam: false,
+            copied_note: None, copied_section: None, copied_all: None,
+            song_credit: "Test".into(), credit_icon: "bf".into(), disable_note_rgb: false,
+            event_type: "---".into(), event_value1: String::new(), event_value2: String::new(), events: Vec::new(),
+            audio_stream: None, audio_sink: None, audio_error: String::new(),
+            show_remove_dialog: false, remove_mode: 0, remove_lane_from: 0, remove_lane_to: 7, remove_before_ms: 0.0, remove_note_count_input: "1".into(),
+            undo_stack: Vec::new(), redo_stack: Vec::new(),
+        }
     }
-    let mut scratch = [0u8; 16 * 1024];
-    while bytes > 0 {
-        let take = bytes.min(scratch.len() as u64) as usize;
-        read_track_data(reader, remaining, &mut scratch[..take])?;
-        bytes -= take as u64;
+
+    fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            song: self.song.clone(),
+            current_section: self.current_section,
+            selected_note: self.selected_note,
+        }
     }
-    Ok(())
-}
 
-fn read_track_vlq<R: Read>(reader: &mut R, remaining: &mut u64) -> Result<u32, String> {
-    let mut value = 0u32;
-    for _ in 0..4 {
-        let byte = read_track_byte(reader, remaining)?;
-        value = (value << 7) | u32::from(byte & 0x7f);
-        if byte & 0x80 == 0 { return Ok(value); }
+    fn record_undo(&mut self) {
+        if !self.save_undos {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            return;
+        }
+        let snapshot = self.snapshot();
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
     }
-    Err("Malformed MIDI: variable-length quantity exceeds four bytes.".into())
-}
 
-fn read_track_data_byte<R: Read>(reader: &mut R, remaining: &mut u64) -> Result<u8, String> {
-    let byte = read_track_byte(reader, remaining)?;
-    if byte & 0x80 != 0 {
-        return Err("Malformed MIDI: expected a data byte but found a status byte.".into());
+    fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            self.set_status("Nothing to undo.");
+            return;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.song = previous.song;
+        self.current_section = previous.current_section.min(self.song.notes.len().saturating_sub(1));
+        self.selected_note = previous.selected_note.filter(|index| {
+            self.song.notes.get(self.current_section).map(|s| *index < s.notes.len()).unwrap_or(false)
+        });
+        let total = self.total_notes();
+        self.set_status(format!("Undo complete. Total notes: {total}.") );
     }
-    Ok(byte)
-}
 
-fn push_parsed_note(notes: &mut Vec<Note>, note: Note) -> Result<(), String> {
-    // Try to reserve before growing so memory pressure becomes a readable error
-    // rather than an allocator panic while parsing a very large file.
-    if notes.len() == notes.capacity() {
-        notes.try_reserve(16_384).map_err(|_| {
-            "Not enough memory to retain all MIDI notes. This file has too many notes for the available RAM; try splitting the MIDI into smaller files or use a machine with more memory.".to_string()
-        })?;
+    fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.set_status("Nothing to redo.");
+            return;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        if self.undo_stack.len() > MAX_UNDO_STEPS { self.undo_stack.remove(0); }
+        self.song = next.song;
+        self.current_section = next.current_section.min(self.song.notes.len().saturating_sub(1));
+        self.selected_note = next.selected_note.filter(|index| {
+            self.song.notes.get(self.current_section).map(|s| *index < s.notes.len()).unwrap_or(false)
+        });
+        let total = self.total_notes();
+        self.set_status(format!("Redo complete. Total notes: {total}.") );
     }
-    notes.push(note);
-    Ok(())
-}
 
-fn push_tempo_event(tempo_events: &mut Vec<(u64, u32)>, event: (u64, u32)) -> Result<(), String> {
-    if tempo_events.len() == tempo_events.capacity() {
-        tempo_events.try_reserve(32).map_err(|_| {
-            "Not enough memory to retain the MIDI tempo map. The file may contain an unreasonable number of tempo events.".to_string()
-        })?;
+    fn safe_bpm(&self) -> f64 { self.song.bpm.max(1.0) }
+    fn storage_step_ms(&self) -> f64 { 15_000.0 / self.safe_bpm() }
+    fn section_duration_ms(&self, index: usize) -> f64 {
+        self.song.notes.get(index).map(|s| s.length_in_steps.max(1) as f64 * self.storage_step_ms()).unwrap_or(16.0 * self.storage_step_ms())
     }
-    tempo_events.push(event);
-    Ok(())
-}
-
-fn push_active_start(starts: &mut VecDeque<u64>, tick: u64) -> Result<(), String> {
-    if starts.len() == starts.capacity() {
-        starts.try_reserve(64).map_err(|_| {
-            "Not enough memory to track overlapping notes. Try splitting the MIDI into smaller files or use a machine with more RAM.".to_string()
-        })?;
+    fn section_start_ms(&self, index: usize) -> f64 { (0..index).map(|i| self.section_duration_ms(i)).sum() }
+    fn section_start_steps(&self, index: usize) -> f64 { self.section_start_ms(index) / self.storage_step_ms() }
+    fn grid_rows(&self) -> usize { (64.0 * GRID_ZOOM_VALUES[self.grid_zoom_index]).round().max(1.0) as usize }
+    fn display_step_ms(&self) -> f64 { self.section_duration_ms(self.current_section) / self.grid_rows().max(1) as f64 }
+    fn camera_zoom(&self) -> f32 { CAMERA_ZOOM_VALUES[self.camera_zoom_index] }
+    fn lane_width(&self) -> f32 { 60.0 * self.camera_zoom() }
+    fn row_height(&self) -> f32 { 60.0 * self.camera_zoom() }
+    fn total_notes(&self) -> String {
+        let physical: usize = self.song.notes.iter().map(|s| s.notes.len()).sum();
+        let mut total = physical.to_string();
+        for pattern in &self.song.compressed_patterns {
+            let lane_count = pattern.lane_to.saturating_sub(pattern.lane_from).saturating_add(1) as u64;
+            let represented = decimal_mul_small(&pattern.note_count_per_lane, lane_count);
+            total = decimal_add(&total, &represented);
+        }
+        format_count_for_display(&total)
     }
-    starts.push_back(tick);
-    Ok(())
-}
+    fn selected_note(&self) -> Option<&Note> { self.selected_note.and_then(|i| self.song.notes.get(self.current_section)?.notes.get(i)) }
 
-fn parse_midi_track<R: Read>(
-    reader: &mut R,
-    track_len: u64,
-    track_index: u32,
-    notes: &mut Vec<Note>,
-    tempo_events: &mut Vec<(u64, u32)>,
-) -> Result<(), String> {
-    let mut remaining = track_len;
-    let mut tick = 0u64;
-    let mut running_status: Option<u8> = None;
-    let mut active: BTreeMap<(u8, u8), VecDeque<u64>> = BTreeMap::new();
+    /// Remove an exact number of notes, starting with the most recently stored
+    /// materialized notes and then the newest symbolic patterns. Symbolic patterns
+    /// are trimmed by lane without expanding their represented events.
+    fn remove_exact_note_count(&mut self, requested: &str) -> Result<String, String> {
+        let mut remaining = normalize_count_input(requested)
+            .map_err(|_| "Enter a valid positive number of notes to remove.".to_string())?;
+        let requested = remaining.clone();
 
-    while remaining > 0 {
-        let delta = read_track_vlq(reader, &mut remaining)? as u64;
-        tick = tick.checked_add(delta).ok_or_else(|| "MIDI track tick position overflowed a 64-bit counter.".to_string())?;
-        let first = read_track_byte(reader, &mut remaining)?;
-        let (status, first_data) = if first & 0x80 != 0 {
-            if first < 0xf0 {
-                running_status = Some(first);
-            } else if first != 0xff {
-                // System-common and SysEx messages cancel channel running status.
-                running_status = None;
+        // Remove materialized notes from the end of the chart first.
+        for section in self.song.notes.iter_mut().rev() {
+            if remaining == "0" { break; }
+            let available = section.notes.len().to_string();
+            if available == "0" { continue; }
+            if decimal_cmp(&remaining, &available).is_ge() {
+                section.notes.clear();
+                remaining = decimal_subtract(&remaining, &available);
+            } else {
+                // remaining is now guaranteed to fit usize because it is less
+                // than this section's Vec length.
+                let count = remaining.parse::<usize>()
+                    .map_err(|_| "Could not interpret the requested note count.".to_string())?;
+                for _ in 0..count { section.notes.pop(); }
+                remaining = "0".into();
             }
-            (first, None)
+        }
+
+        // Then trim symbolic patterns newest-first. Each pattern has the same
+        // exact count on every lane. Complete lanes are removed first; if the
+        // requested count ends partway through a lane, keep that lane as a
+        // single-lane pattern with an exact reduced note_count_per_lane.
+        let mut kept_reversed = Vec::with_capacity(self.song.compressed_patterns.len());
+        for pattern in self.song.compressed_patterns.drain(..).rev() {
+            if remaining == "0" {
+                kept_reversed.push(pattern);
+                continue;
+            }
+
+            let lane_count = pattern.lane_to.saturating_sub(pattern.lane_from).saturating_add(1);
+            if lane_count == 0 {
+                continue;
+            }
+            let per_lane = pattern.note_count_per_lane.clone();
+            let total = decimal_mul_small(&per_lane, lane_count as u64);
+            if decimal_cmp(&remaining, &total).is_ge() {
+                remaining = decimal_subtract(&remaining, &total);
+                continue;
+            }
+
+            let mut amount_left = remaining.clone();
+            let mut fully_removed_lanes = 0usize;
+            while fully_removed_lanes < lane_count && decimal_cmp(&amount_left, &per_lane).is_ge() {
+                amount_left = decimal_subtract(&amount_left, &per_lane);
+                fully_removed_lanes += 1;
+            }
+
+            // `amount_left` is the portion removed from the next lane, if any.
+            let partial_lane = pattern.lane_to.saturating_sub(fully_removed_lanes);
+            if amount_left != "0" {
+                let partial_remaining = decimal_subtract(&per_lane, &amount_left);
+                if partial_remaining != "0" {
+                    let mut partial = pattern.clone();
+                    partial.lane_from = partial_lane;
+                    partial.lane_to = partial_lane;
+                    partial.note_count_per_lane = partial_remaining.clone();
+                    // Preserve the pattern's original timing span as much as possible,
+                    // but shorten its tail to match the remaining symbolic event count.
+                    // The count itself remains exact in note_count_per_lane; this ratio
+                    // only controls the editor's intentionally sampled visualization.
+                    let remaining_rows = decimal_ratio_to_f64(&partial_remaining, &partial.density)
+                        .min(partial.strength_rows)
+                        .max(f64::MIN_POSITIVE);
+                    partial.strength_rows = remaining_rows;
+                    partial.rows = remaining_rows.ceil().max(1.0) as usize;
+                    kept_reversed.push(partial);
+                }
+            }
+
+            // Lanes below the partially removed lane retain their full count.
+            // When `amount_left` is zero, the next lane is untouched too, so
+            // retain it as the highest lane in the remaining full-lane range.
+            if amount_left == "0" {
+                let mut full_lanes = pattern;
+                full_lanes.lane_to = full_lanes.lane_to.saturating_sub(fully_removed_lanes);
+                if full_lanes.lane_from <= full_lanes.lane_to {
+                    kept_reversed.push(full_lanes);
+                }
+            } else if partial_lane > pattern.lane_from {
+                let mut full_lanes = pattern;
+                full_lanes.lane_to = partial_lane - 1;
+                if full_lanes.lane_from <= full_lanes.lane_to {
+                    kept_reversed.push(full_lanes);
+                }
+            }
+            remaining = "0".into();
+        }
+        self.song.compressed_patterns = kept_reversed.into_iter().rev().collect();
+
+        let removed = decimal_subtract(&requested, &remaining);
+        Ok(removed)
+    }
+
+    fn set_status(&mut self, s: impl Into<String>) { self.status = s.into(); }
+    fn set_mania_keys_per_side(&mut self, keys: usize) {
+        let desired = keys.clamp(1, 32) * 2;
+        if self.song.mania == desired { return; }
+        self.record_undo();
+        self.song.mania = desired;
+        let lane_count = self.song.mania;
+        for section in &mut self.song.notes { section.notes.retain(|n| n.lane < lane_count); }
+        self.song.compressed_patterns.retain_mut(|p| {
+            if p.lane_from >= lane_count { return false; }
+            p.lane_to = p.lane_to.min(lane_count - 1);
+            true
+        });
+        self.selected_note = None;
+        self.camera_x_offset = self.camera_x_offset.max(0.0);
+    }
+    fn rescale_for_bpm_change(&mut self, old_bpm: f64, new_bpm: f64) {
+        if old_bpm <= 0.0 || new_bpm <= 0.0 || (old_bpm - new_bpm).abs() < f64::EPSILON { return; }
+        // Keep notes anchored to musical grid steps when the tempo changes, as in the Java editor.
+        let ratio = old_bpm / new_bpm;
+        for section in &mut self.song.notes {
+            for note in &mut section.notes { note.time_ms *= ratio; note.sustain_ms *= ratio; }
+        }
+        for pattern in &mut self.song.compressed_patterns {
+            pattern.start_ms *= ratio;
+            pattern.row_step_ms *= ratio;
+        }
+    }
+    fn ensure_section(&mut self, index: usize) {
+        while self.song.notes.len() <= index { self.song.notes.push(Section::default()); }
+    }
+    fn move_section(&mut self, delta: isize) {
+        let next = (self.current_section as isize + delta).max(0) as usize;
+        self.ensure_section(next);
+        self.current_section = next;
+        self.selected_note = None;
+        self.scroll_row_offset = 0.0;
+        self.position_steps = self.section_start_steps(next);
+        // Keep audio in sync when the playhead jumps to a section boundary.
+        self.sync_audio_to_position();
+    }
+    fn jump_to_playhead_section(&mut self) {
+        let mut global_ms = self.position_steps * self.storage_step_ms();
+        if global_ms < 0.0 { global_ms = 0.0; }
+        let mut start = 0.0;
+        for idx in 0..self.song.notes.len() {
+            let end = start + self.section_duration_ms(idx);
+            if global_ms < end || idx + 1 == self.song.notes.len() {
+                if self.current_section != idx { self.current_section = idx; self.selected_note = None; }
+                if !self.disable_autoscroll {
+                    self.scroll_row_offset = ((global_ms - start).max(0.0) / self.display_step_ms().max(0.001)) as f32;
+                    self.scroll_row_offset = self.scroll_row_offset.clamp(0.0, self.grid_rows().saturating_sub(1) as f32);
+                }
+                return;
+            }
+            start = end;
+        }
+    }
+    fn current_section_mut(&mut self) -> &mut Section {
+        self.ensure_section(self.current_section);
+        &mut self.song.notes[self.current_section]
+    }
+
+    fn click_grid(&mut self, lane: usize, display_row: f64, right_click: bool) {
+        if lane >= self.song.mania { return; }
+        let step_ms = self.display_step_ms().max(0.0001);
+        // Preserve snapped placement for new notes, but use the unsnapped pointer
+        // row to select/delete notes at their real stored (possibly off-grid) time.
+        let pointer_row = display_row.max(0.0);
+        let snapped_time = pointer_row.floor() * step_ms;
+        // Only test notes near the pointer row. A full scan over millions of
+        // materialized notes freezes the UI; distant notes cannot be the hit target.
+        const HIT_ROW_WINDOW: f64 = 2.0;
+        let existing = self.song.notes[self.current_section].notes.iter()
+            .enumerate()
+            .filter_map(|(i, note)| {
+                let note_row = note.time_ms / step_ms;
+                if (note_row - pointer_row).abs() > HIT_ROW_WINDOW {
+                    return None;
+                }
+                note_hit_distance(note, lane, pointer_row, step_ms).map(|distance| (i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        if right_click {
+            if let Some(i) = existing {
+                self.record_undo();
+                self.song.notes[self.current_section].notes.remove(i);
+                self.selected_note = None;
+                self.set_status(format!("Removed note in lane {lane}, including off-grid notes."));
+            }
+        } else if self.ez_spam {
+            let density = self.spam_density_text.clone();
+            let strength = self.spam_strength.floor().max(1.0);
+            self.spam_generate(lane, lane, &density, strength, pointer_row as usize, true);
+        } else if let Some(i) = existing {
+            self.selected_note = Some(i);
+            self.sustain_ms = self.song.notes[self.current_section].notes[i].sustain_ms;
+            self.set_status(format!("Selected note {} in lane {}.", format_count_with_commas(&(i + 1).to_string()), lane));
         } else {
-            let status = running_status.ok_or_else(|| {
-                "Malformed MIDI: running-status data appeared before a channel status byte.".to_string()
-            })?;
-            (status, Some(first))
+            let time = snapped_time.min(self.section_duration_ms(self.current_section).max(0.0));
+            self.record_undo();
+            let sec = self.current_section_mut();
+            sec.notes.push(Note { time_ms: time, lane, sustain_ms: 0.0 });
+            let new_index = sec.notes.len() - 1;
+            self.selected_note = Some(new_index);
+            self.sustain_ms = 0.0;
+            self.set_status(format!("Added note in lane {lane}, at {:.2} ms.", self.section_start_ms(self.current_section) + time));
+        }
+    }
+
+    fn extend_selected(&mut self, full_note: bool) {
+        let index = match self.selected_note { Some(i) if i < self.song.notes[self.current_section].notes.len() => i, _ => { self.set_status("Select a note first, then press E or P."); return; } };
+        let increment = if full_note { self.display_step_ms() } else { self.display_step_ms() };
+        self.record_undo();
+        self.song.notes[self.current_section].notes[index].sustain_ms += increment.max(1.0);
+        self.sustain_ms = self.song.notes[self.current_section].notes[index].sustain_ms;
+        self.set_status(format!("Sustain set to {:.2} ms.", self.sustain_ms));
+    }
+
+    fn spam_generate(&mut self, lane_from: usize, lane_to: usize, density_input: &str, strength_rows: f64, start_row: usize, visual_rows: bool) {
+        let density = match normalize_count_input(density_input) {
+            Ok(value) => value,
+            Err(error) => { self.set_status(error); return; }
+        };
+        let from = lane_from.min(lane_to).min(self.song.mania.saturating_sub(1));
+        let to = lane_from.max(lane_to).min(self.song.mania.saturating_sub(1));
+        let lane_count = to.saturating_sub(from).saturating_add(1);
+        let strength = strength_rows.max(0.03125).min(MAX_COMPRESSED_PATTERN_ROWS as f64);
+        let row_count = strength.ceil() as usize;
+        let count_per_lane = decimal_ceil_mul_f64(&density, strength);
+        let total_count = decimal_mul_small(&count_per_lane, lane_count as u64);
+
+        // Keep ordinary notes for small requests so each note is directly editable.
+        // For bigger requests, switch to a compact pattern instead of refusing the
+        // action or allocating one Note value for every represented event.
+        let materialized = match (
+            density.parse::<usize>(),
+            count_per_lane.parse::<usize>(),
+            total_count.parse::<usize>(),
+        ) {
+            (Ok(density_usize), Ok(row_events), Ok(total))
+                if density_usize > 0 && row_events > 0 && total <= MATERIALIZE_NOTE_THRESHOLD =>
+            {
+                Some((density_usize, row_events, total))
+            }
+            _ => None,
         };
 
-        match status {
-            0x80..=0xef => {
-                let command = status & 0xf0;
-                let channel = status & 0x0f;
-                let data1 = match first_data {
-                    Some(value) => value,
-                    None => read_track_data_byte(reader, &mut remaining)?,
-                };
-                let has_second = !matches!(command, 0xc0 | 0xd0);
-                let data2 = if has_second { read_track_data_byte(reader, &mut remaining)? } else { 0 };
-                match command {
-                    0x90 if data2 > 0 => {
-                        let starts = active.entry((channel, data1)).or_default();
-                        push_active_start(starts, tick)?;
+        let step_ms = if visual_rows { self.display_step_ms() } else { self.storage_step_ms() };
+        let start_ms = start_row as f64 * step_ms;
+        let end_ms = start_ms + strength * step_ms;
+        let section_index = self.current_section;
+
+        self.record_undo();
+        {
+            let sec = self.current_section_mut();
+            sec.notes.retain(|n| !(n.lane >= from && n.lane <= to && n.time_ms >= start_ms && n.time_ms < end_ms));
+        }
+        // Replace only overlapping compressed patterns; unrelated sections and lanes survive.
+        self.song.compressed_patterns.retain(|p| {
+            !(p.section_index == section_index
+                && p.lane_from <= to && p.lane_to >= from
+                && p.start_ms < end_ms && p.end_ms() > start_ms)
+        });
+
+        if let Some((effective_density, row_events, note_count)) = materialized {
+            let step_fraction = 1.0 / effective_density as f64;
+            let sec = self.current_section_mut();
+            sec.notes.reserve(note_count);
+            for i in 0..row_events {
+                let offset = i as f64 * step_fraction;
+                if offset >= strength { break; }
+                let time = start_ms + offset * step_ms;
+                for lane in from..=to {
+                    sec.notes.push(Note { time_ms: time, lane, sustain_ms: 0.0 });
+                }
+            }
+            self.selected_note = None;
+            self.set_status(format!("Generated {} individual note objects.", format_count_with_commas(&note_count.to_string())));
+        } else {
+            // Store arbitrarily dense finite counts symbolically. Rendering samples a
+            // handful of sprites per visible row, while the exact count remains a string.
+            self.song.compressed_patterns.push(CompressedSpamPattern {
+                section_index,
+                start_ms,
+                row_step_ms: step_ms,
+                rows: row_count.max(1).min(MAX_COMPRESSED_PATTERN_ROWS),
+                density,
+                strength_rows: strength,
+                note_count_per_lane: count_per_lane,
+                lane_from: from,
+                lane_to: to,
+            });
+            self.selected_note = None;
+            self.set_status(format!(
+                "Represented {} notes as a compressed pattern to avoid a huge memory allocation. Large patterns are preserved by Rust Editor's JSON extension.",
+                format_count_for_display(&total_count)
+            ));
+        }
+    }
+
+    fn swap_sides(&mut self) {
+        self.record_undo();
+        let half = self.song.mania / 2;
+        for note in &mut self.song.notes[self.current_section].notes {
+            if note.lane < half { note.lane += half; } else { note.lane -= half; }
+        }
+        let mut updated = Vec::with_capacity(self.song.compressed_patterns.len() + 1);
+        for pattern in self.song.compressed_patterns.drain(..) {
+            if pattern.section_index != self.current_section {
+                updated.push(pattern);
+                continue;
+            }
+            if pattern.lane_from < half {
+                let mut left = pattern.clone();
+                left.lane_from = pattern.lane_from + half;
+                left.lane_to = pattern.lane_to.min(half - 1) + half;
+                updated.push(left);
+            }
+            if pattern.lane_to >= half {
+                let mut right = pattern;
+                right.lane_from = right.lane_from.max(half) - half;
+                right.lane_to -= half;
+                updated.push(right);
+            }
+        }
+        self.song.compressed_patterns = updated;
+        self.set_status("Swapped opponent and player lanes for this section, including compressed patterns.");
+    }
+
+    fn copy_selected_note(&mut self) {
+        self.copied_note = self.selected_note().cloned();
+        self.set_status(if self.copied_note.is_some() { "Copied selected note." } else { "Select a note before copying." });
+    }
+    fn paste_selected_note(&mut self) {
+        if let Some(mut n) = self.copied_note.clone() {
+            self.record_undo();
+            n.time_ms = (n.time_ms + self.display_step_ms()).min(self.section_duration_ms(self.current_section));
+            self.song.notes[self.current_section].notes.push(n);
+            self.selected_note = Some(self.song.notes[self.current_section].notes.len() - 1);
+            self.set_status("Pasted note one visual row later.");
+        } else { self.set_status("The note clipboard is empty."); }
+    }
+    fn copy_current_section(&mut self) {
+        self.copied_section = Some(SectionClipboard { section: self.song.notes[self.current_section].clone() });
+        self.set_status(format!("Copied section {} ({} notes).", format_count_with_commas(&self.current_section.to_string()), format_count_with_commas(&self.song.notes[self.current_section].notes.len().to_string())));
+    }
+    fn paste_section_here(&mut self) {
+        if let Some(c) = self.copied_section.clone() {
+            self.record_undo();
+            self.song.notes[self.current_section] = c.section;
+            self.selected_note = None;
+            self.set_status("Pasted copied section here.");
+        } else { self.set_status("Copy a section first."); }
+    }
+    fn paste_next_section(&mut self) {
+        if let Some(c) = self.copied_section.clone() {
+            self.record_undo();
+            let target = self.current_section + 1;
+            self.ensure_section(target);
+            self.song.notes[target] = c.section;
+            self.set_status(format!("Pasted copied section into section {target}."));
+        } else { self.set_status("Copy a section first."); }
+    }
+    fn copy_all_notes(&mut self) {
+        let secs = self.song.notes.iter().filter(|s| !s.notes.is_empty()).cloned().collect::<Vec<_>>();
+        self.copied_all = Some(AllClipboard { sections: secs.clone() });
+        self.set_status(format!("Copied {} non-empty sections ({} notes).", format_count_with_commas(&secs.len().to_string()), format_count_with_commas(&secs.iter().map(|s| s.notes.len()).sum::<usize>().to_string())));
+    }
+    fn paste_all_notes(&mut self) {
+        let copied = match self.copied_all.clone() { Some(c) if !c.sections.is_empty() => c, _ => { self.set_status("Copy all notes first."); return; } };
+        self.record_undo();
+        for (offset, sec) in copied.sections.into_iter().enumerate() {
+            self.ensure_section(self.current_section + offset);
+            self.song.notes[self.current_section + offset] = sec;
+        }
+        self.set_status("Pasted copied non-empty sections from the current section.");
+    }
+
+    fn load_audio(&mut self, path: &Path) {
+        self.audio_sink = None;
+        self.audio_stream = None;
+        match OutputStream::try_default() {
+            Ok((stream, handle)) => match File::open(path).map(BufReader::new).map_err(|e| e.to_string()).and_then(|r| Decoder::new(r).map_err(|e| e.to_string())) {
+                Ok(decoder) => match Sink::try_new(&handle) {
+                    Ok(sink) => { sink.append(decoder); sink.pause(); self.audio_stream = Some(stream); self.audio_sink = Some(sink); self.song.audio_file_path = path.to_string_lossy().to_string(); self.audio_error.clear(); self.set_status(format!("Loaded audio: {}", path.display())); }
+                    Err(e) => self.audio_error = format!("Could not create audio sink: {e}"),
+                },
+                Err(e) => self.audio_error = format!("Could not decode audio: {e}"),
+            },
+            Err(e) => self.audio_error = format!("Audio output unavailable: {e}"),
+        }
+        if !self.audio_error.is_empty() { self.set_status(self.audio_error.clone()); }
+    }
+
+    fn sync_audio_to_position(&mut self) {
+        if let Some(sink) = &self.audio_sink {
+            let seek_ms = (self.position_steps.max(0.0) * self.storage_step_ms()).max(0.0);
+            let _ = sink.try_seek(Duration::from_secs_f64(seek_ms / 1000.0));
+        }
+    }
+
+    fn toggle_playback(&mut self) {
+        self.is_playing = !self.is_playing;
+        if self.is_playing {
+            self.sync_audio_to_position();
+            if let Some(sink) = &self.audio_sink {
+                sink.play();
+            }
+        } else if let Some(sink) = &self.audio_sink {
+            sink.pause();
+        }
+        self.last_update = Instant::now();
+        self.set_status(if self.is_playing { "Playback started." } else { "Playback paused." });
+    }
+
+    fn save_compressed_binary_dialog(&mut self) {
+        let default_name = format!("{}.bin.zst", safe_filename(&self.song.song));
+        if let Some(chosen) = FileDialog::new()
+            .set_title("Export Compressed Binary Chart (.bin.zst)")
+            .add_filter("Compressed Binary (.bin.zst)", &["zst"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            let lower_name = chosen.file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let target = if lower_name.ends_with(".bin.zst") {
+                chosen
+            } else {
+                let name = chosen.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| "chart".into());
+                let base = name.strip_suffix(".zst").unwrap_or(name.as_str());
+                let base = base.strip_suffix(".bin").unwrap_or(base);
+                chosen.with_file_name(format!("{base}.bin.zst"))
+            };
+            match self.save_compressed_binary(&target) {
+                Ok(()) => self.set_status(format!("Saved compressed chart to {} ({} notes).", target.display(), self.total_notes())),
+                Err(e) => self.set_status(format!("Compressed BIN save failed: {e}")),
+            }
+        }
+    }
+
+    fn save_chart_dialog(&mut self) {
+        let chosen = FileDialog::new()
+            .set_title("Export Chart")
+            .add_filter("ADRCX Unified Chart (.adrcx)", &["adrcx"])
+            .add_filter("ADRC Chart (.adrc)", &["adrc"])
+            .add_filter("ADRCBIN Chart (.adrcbin)", &["adrcbin"])
+            .add_filter("FNF Chart JSON (.json)", &["json"])
+            .add_filter("FNF Editor Binary (.bin)", &["bin"])
+            .add_filter("Compressed Binary (.bin.zst)", &["zst"])
+            .set_file_name(&format!("{}.adrcx", safe_filename(&self.song.song)))
+            .save_file();
+        if let Some(path) = chosen {
+            let file_name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let result = if extension == "adrcx" {
+                self.save_adrcx(&path)
+            } else if extension == "adrc" {
+                self.save_adrc(&path)
+            } else if extension == "adrcbin" {
+                self.save_adrcbin(&path)
+            } else if file_name.ends_with(".bin.zst") || extension == "zst" {
+                self.save_compressed_binary(&path)
+            } else if extension == "bin" {
+                self.save_binary(&path)
+            } else {
+                self.save_json(&path)
+            };
+            match result {
+                Ok(()) => self.set_status(format!("Saved chart to {} ({} notes).", path.display(), self.total_notes())),
+                Err(e) => self.set_status(format!("Save failed: {e}")),
+            }
+        }
+    }
+    /// Export the legacy ADRC archive as a standard ZIP file containing
+    /// Stuff.json, Sections.json and Notes.json. Symbolic patterns are retained
+    /// in Notes.json instead of being expanded into individual note objects.
+    fn save_adrc(&self, path: &Path) -> Result<(), String> {
+        let stuff = json!({
+            "format":"ADRC","version":1,
+            "song":{
+                "song":self.song.song,"bpm":self.safe_bpm(),
+                "needsVoices":self.song.needs_voices,"player1":self.song.player1,
+                "player2":self.song.player2,"gfVersion":self.song.gf_version,
+                "speed":self.song.speed,"mania":self.song.mania,
+                "stage":self.song.stage.name,
+                "rustEditorStage":stage_to_json(&self.song.stage),
+                "generatedBy":"Rust Editor"
+            }
+        });
+        let mut sections = Vec::with_capacity(self.song.notes.len());
+        let mut note_start = 0u64;
+        for sec in &self.song.notes {
+            let count = sec.notes.iter().filter(|n| n.lane < self.song.mania).count() as u64;
+            sections.push(json!({
+                "lengthInSteps":sec.length_in_steps.max(1),
+                "mustHitSection":sec.must_hit_section,
+                "noteStart":note_start,"noteCount":count
+            }));
+            note_start = note_start.saturating_add(count);
+        }
+        let notes = json!({
+            "format":"ADRC-NOTES","version":1,"laneBits":6,
+            "timeUnit":"milliseconds",
+            "notes":self.song.notes.iter().enumerate().flat_map(|(si,sec)| {
+                sec.notes.iter().filter(|n| n.lane < self.song.mania).map(move |n| json!({
+                    "section":si,"timeMs":round3(n.time_ms),
+                    "lane":n.lane,"sustainMs":round3(n.sustain_ms)
+                }))
+            }).collect::<Vec<Value>>(),
+            "patterns":self.song.compressed_patterns.iter().map(|p| json!({
+                "sectionIndex":p.section_index,"startMs":p.start_ms,
+                "rowStepMs":p.row_step_ms,"rows":p.rows,"density":p.density,
+                "strengthRows":p.strength_rows,"noteCountPerLane":p.note_count_per_lane,
+                "laneFrom":p.lane_from,"laneTo":p.lane_to
+            })).collect::<Vec<Value>>()
+        });
+        let entries = vec![
+            ("Stuff.json", serde_json::to_vec(&stuff).map_err(|e|e.to_string())?),
+            ("Sections.json", serde_json::to_vec(&json!({"format":"ADRC-SECTIONS","version":1,"sections":sections})).map_err(|e|e.to_string())?),
+            ("Notes.json", serde_json::to_vec(&notes).map_err(|e|e.to_string())?),
+        ];
+        let bytes = build_stored_zip(&entries)?;
+        write_atomic(path, &bytes)
+    }
+
+    /// ADRCBIN1 is this editor's documented binary envelope: metadata JSON plus
+    /// a Zstandard-compressed FNFEBIN5 payload. It preserves stage data and symbolic patterns.
+    fn save_adrcbin(&self, path: &Path) -> Result<(), String> {
+        let metadata = serde_json::to_vec(&json!({
+            "format":"ADRCBIN","version":1,"song":self.song.song,
+            "stage":self.song.stage.name,
+            "rustEditorStage":stage_to_json(&self.song.stage),
+            "payloadFormat":"FNFEBIN5","compression":"zstd"
+        })).map_err(|e|e.to_string())?;
+        let mut raw = Vec::new();
+        self.write_binary_v5(&mut raw)?;
+        let payload = zstd::stream::encode_all(raw.as_slice(), 6).map_err(|e|e.to_string())?;
+        let mut out = Vec::with_capacity(32 + metadata.len() + payload.len());
+        out.extend_from_slice(b"ADRCBIN1");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crc32(&payload).to_le_bytes());
+        out.extend_from_slice(&metadata);
+        out.extend_from_slice(&payload);
+        write_atomic(path, &out)
+    }
+
+    /// ADRCX v1: custom 64-byte header and 40-byte directory entries.
+    /// META and SECT are zstd-compressed JSON; NOTE is zstd-compressed FNFEBIN5.
+    fn save_adrcx(&self, path: &Path) -> Result<(), String> {
+        let metadata = serde_json::to_vec(&json!({
+            "format":"ADRCX","version":1,"song":self.song.song,
+            "bpm":self.safe_bpm(),"mania":self.song.mania,
+            "stage":self.song.stage.name,
+            "rustEditorStage":stage_to_json(&self.song.stage),
+            "noteCount":self.total_notes().to_string()
+        })).map_err(|e|e.to_string())?;
+        let sections = serde_json::to_vec(&json!({
+            "sections":self.song.notes.iter().map(|sec| json!({
+                "lengthInSteps":sec.length_in_steps.max(1),
+                "mustHitSection":sec.must_hit_section
+            })).collect::<Vec<Value>>()
+        })).map_err(|e|e.to_string())?;
+        let mut note_raw = Vec::new();
+        self.write_binary_v5(&mut note_raw)?;
+        let chunks = vec![
+            (*b"META", zstd::stream::encode_all(metadata.as_slice(), 6).map_err(|e|e.to_string())?, metadata.len() as u64),
+            (*b"SECT", zstd::stream::encode_all(sections.as_slice(), 6).map_err(|e|e.to_string())?, sections.len() as u64),
+            (*b"NOTE", zstd::stream::encode_all(note_raw.as_slice(), 6).map_err(|e|e.to_string())?, note_raw.len() as u64),
+        ];
+        let header_size = 64u64;
+        let entry_size = 40u64;
+        let directory_offset = header_size;
+        let data_start = header_size + entry_size * chunks.len() as u64;
+        let mut cursor = data_start;
+        let mut directory = Vec::new();
+        let mut payloads = Vec::new();
+        for (tag, payload, raw_size) in chunks {
+            let padding = ((8 - (cursor % 8)) % 8) as usize;
+            cursor += padding as u64;
+            let offset = cursor;
+            directory.extend_from_slice(&tag);
+            directory.extend_from_slice(&1u32.to_le_bytes()); // zstd flag
+            directory.extend_from_slice(&offset.to_le_bytes());
+            directory.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            directory.extend_from_slice(&raw_size.to_le_bytes());
+            directory.extend_from_slice(&crc32(&payload).to_le_bytes());
+            directory.extend_from_slice(&0u32.to_le_bytes());
+            cursor += payload.len() as u64;
+            payloads.push((padding, payload));
+        }
+        let file_size = cursor;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"ADRCX001");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(header_size as u32).to_le_bytes());
+        out.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&directory_offset.to_le_bytes());
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // header CRC, computed below
+        out.extend_from_slice(&[0u8; 20]);
+        let header_crc = crc32(&out);
+        out[40..44].copy_from_slice(&header_crc.to_le_bytes());
+        out.extend_from_slice(&directory);
+        for (padding, payload) in payloads {
+            out.extend(std::iter::repeat(0u8).take(padding));
+            out.extend_from_slice(&payload);
+        }
+        write_atomic(path, &out)
+    }
+
+    fn save_json(&self, path: &Path) -> Result<(), String> {
+        let mut sections = Vec::with_capacity(self.song.notes.len());
+        let mut start_ms = 0.0;
+        for sec in &self.song.notes {
+            // Internally, lanes are absolute: the first half is opponent and the
+            // second half is player. Write the older Psych-compatible sectionNotes
+            // convention (no psych_v1 format marker); Psych Engine can normalize it
+            // when loading, and this editor can read it back without side changes.
+            let mut tuples: Vec<Value> = sec.notes.iter().filter_map(|n| {
+                let psych_lane = editor_lane_to_psych_lane(
+                    n.lane, sec.must_hit_section, self.song.mania
+                )?;
+                Some(json!([round3(start_ms + n.time_ms), psych_lane, round3(n.sustain_ms)]))
+            }).collect();
+            // The Java source preserves section/note insertion order; preserve that here too.
+            tuples.shrink_to_fit();
+            sections.push(json!({ "lengthInSteps": sec.length_in_steps.max(1), "mustHitSection": sec.must_hit_section, "sectionNotes": tuples }));
+            start_ms += sec.length_in_steps.max(1) as f64 * self.storage_step_ms();
+        }
+        let mut song_json = json!({
+            "song": self.song.song, "bpm": self.safe_bpm(), "needsVoices": self.song.needs_voices,
+            "player1": self.song.player1, "player2": self.song.player2, "gfVersion": self.song.gf_version,
+            "speed": self.song.speed, "mania": self.song.mania.clamp(2, 64), "notes": sections,
+            "stage": self.song.stage.name,
+            "rustEditorStage": stage_to_json(&self.song.stage),
+            "generatedBy": "Rust Editor"
+        });
+        // Standard sectionNotes stays interoperable for ordinary charts. Rust Editor's
+        // private extension preserves high-density symbolic patterns without expanding
+        // billions of entries into an enormous JSON array.
+        if !self.song.compressed_patterns.is_empty() {
+            song_json["rustEditorCompressedPatterns"] = json!(self.song.compressed_patterns.iter().map(|p| json!({
+                "sectionIndex": p.section_index, "startMs": p.start_ms, "rowStepMs": p.row_step_ms,
+                "rows": p.rows, "density": p.density, "strengthRows": p.strength_rows,
+                "noteCountPerLane": p.note_count_per_lane,
+                "laneFrom": p.lane_from, "laneTo": p.lane_to
+            })).collect::<Vec<Value>>());
+        }
+        let root = json!({ "song": song_json });
+        let mut file = File::create(path).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut file, &root).map_err(|e| e.to_string())?;
+        file.write_all(b"\n").map_err(|e| e.to_string())
+    }
+    /// Save the editor's extended binary format through a Zstandard stream.
+    /// FNFEBIN5 stores stage metadata and symbolic high-density patterns.
+    fn save_compressed_binary(&self, path: &Path) -> Result<(), String> {
+        const ZSTD_LEVEL: i32 = 6;
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "chart.bin.zst".into());
+        let tmp = path.with_file_name(format!("{file_name}.saving"));
+
+        let result = (|| {
+            let file = File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL)
+                .map_err(|e| format!("Could not start Zstandard compression: {e}"))?;
+            self.write_binary_v5(&mut encoder)?;
+            let output = encoder.finish().map_err(|e| format!("Could not finish Zstandard compression: {e}"))?;
+            output.sync_all().map_err(|e| e.to_string())?;
+            fs::rename(&tmp, path).map_err(|e| e.to_string())
+        })();
+
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// FNFEBIN5 is used inside .bin.zst, .adrcbin, and .adrcx containers.
+    /// It extends FNFEBIN4 by writing stage configuration before section data.
+    fn write_binary_v5(&self, out: &mut impl Write) -> Result<(), String> {
+        write_bin_string(out, "FNFEBIN5")?;
+        write_bin_string(out, &self.song.song)?;
+        out.write_all(&self.safe_bpm().to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&[u8::from(self.song.needs_voices)]).map_err(|e| e.to_string())?;
+        write_bin_string(out, &self.song.player1)?;
+        write_bin_string(out, &self.song.player2)?;
+        write_bin_string(out, &self.song.gf_version)?;
+        out.write_all(&self.song.speed.to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&(self.song.mania.clamp(2, 64) as i32).to_be_bytes()).map_err(|e| e.to_string())?;
+        write_bin_string(out, &self.song.stage.name)?;
+        write_bin_string(out, &self.song.stage.directory)?;
+        out.write_all(&self.song.stage.default_zoom.to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&self.song.stage.camera_speed.to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&[u8::from(self.song.stage.is_pixel_stage)]).map_err(|e| e.to_string())?;
+        for coordinate in [self.song.stage.gf_x, self.song.stage.gf_y, self.song.stage.dad_x, self.song.stage.dad_y, self.song.stage.bf_x, self.song.stage.bf_y] {
+            out.write_all(&coordinate.to_be_bytes()).map_err(|e| e.to_string())?;
+        }
+
+        let section_count = i64::try_from(self.song.notes.len())
+            .map_err(|_| "Too many sections for FNFEBIN5".to_string())?;
+        out.write_all(&section_count.to_be_bytes()).map_err(|e| e.to_string())?;
+        let mut start_ms = 0.0;
+        for section in &self.song.notes {
+            let length = i32::try_from(section.length_in_steps.max(1))
+                .map_err(|_| "Section length is too large for FNFEBIN5".to_string())?;
+            let valid_count = section.notes.iter().filter(|n| n.lane < self.song.mania).count();
+            let note_count = i64::try_from(valid_count)
+                .map_err(|_| "Too many materialized notes in one section".to_string())?;
+
+            out.write_all(&length.to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&[u8::from(section.must_hit_section)]).map_err(|e| e.to_string())?;
+            out.write_all(&note_count.to_be_bytes()).map_err(|e| e.to_string())?;
+            for note in section.notes.iter().filter(|n| n.lane < self.song.mania) {
+                out.write_all(&(start_ms + note.time_ms).to_be_bytes()).map_err(|e| e.to_string())?;
+                let lane = i32::try_from(note.lane).map_err(|_| "Note lane is too large".to_string())?;
+                out.write_all(&lane.to_be_bytes()).map_err(|e| e.to_string())?;
+                out.write_all(&note.sustain_ms.to_be_bytes()).map_err(|e| e.to_string())?;
+            }
+            start_ms += section.length_in_steps.max(1) as f64 * self.storage_step_ms();
+        }
+
+        let pattern_count = i64::try_from(self.song.compressed_patterns.len())
+            .map_err(|_| "Too many compressed patterns for FNFEBIN5".to_string())?;
+        out.write_all(&pattern_count.to_be_bytes()).map_err(|e| e.to_string())?;
+        for pattern in &self.song.compressed_patterns {
+            let section_index = i64::try_from(pattern.section_index)
+                .map_err(|_| "Pattern section index is too large".to_string())?;
+            let rows = i64::try_from(pattern.rows)
+                .map_err(|_| "Pattern row count is too large".to_string())?;
+            let lane_from = i32::try_from(pattern.lane_from).map_err(|_| "Pattern lane is too large".to_string())?;
+            let lane_to = i32::try_from(pattern.lane_to).map_err(|_| "Pattern lane is too large".to_string())?;
+            out.write_all(&section_index.to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&pattern.start_ms.to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&pattern.row_step_ms.to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&rows.to_be_bytes()).map_err(|e| e.to_string())?;
+            write_bin_string(out, &pattern.density)?;
+            out.write_all(&pattern.strength_rows.to_be_bytes()).map_err(|e| e.to_string())?;
+            write_bin_string(out, &pattern.note_count_per_lane)?;
+            out.write_all(&lane_from.to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&lane_to.to_be_bytes()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn save_binary(&self, path: &Path) -> Result<(), String> {
+        if self.song.stage != StageData::default() {
+            return Err("Legacy .bin cannot store stage settings. Export as JSON, .bin.zst, .adrc, .adrcbin, or .adrcx to preserve them.".into());
+        }
+        if !self.song.compressed_patterns.is_empty() {
+            return Err("BIN export cannot preserve symbolic high-density patterns. Use JSON or the new .bin.zst format to retain them.".into());
+        }
+        let tmp = path.with_extension(format!("{}.saving", path.extension().unwrap_or_default().to_string_lossy()));
+        let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
+        write_bin_string(&mut out, "FNFEBIN3")?; write_bin_string(&mut out, &self.song.song)?;
+        out.write_all(&self.safe_bpm().to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&[u8::from(self.song.needs_voices)]).map_err(|e| e.to_string())?;
+        write_bin_string(&mut out, &self.song.player1)?; write_bin_string(&mut out, &self.song.player2)?; write_bin_string(&mut out, &self.song.gf_version)?;
+        out.write_all(&self.song.speed.to_be_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&(self.song.mania.clamp(2, 64) as i32).to_be_bytes()).map_err(|e| e.to_string())?;
+        let mut start_ms = 0.0;
+        for sec in &self.song.notes {
+            let valid: Vec<&Note> = sec.notes.iter().filter(|n| n.lane < self.song.mania).collect();
+            out.write_all(&(sec.length_in_steps.max(1) as i32).to_be_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&[u8::from(sec.must_hit_section)]).map_err(|e| e.to_string())?;
+            out.write_all(&(valid.len() as i64).to_be_bytes()).map_err(|e| e.to_string())?;
+            for n in valid { out.write_all(&(start_ms + n.time_ms).to_be_bytes()).map_err(|e| e.to_string())?; out.write_all(&(n.lane as i32).to_be_bytes()).map_err(|e| e.to_string())?; out.write_all(&n.sustain_ms.to_be_bytes()).map_err(|e| e.to_string())?; }
+            start_ms += sec.length_in_steps.max(1) as f64 * self.storage_step_ms();
+        }
+        out.flush().map_err(|e| e.to_string())?; drop(out);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    fn load_chart_dialog(&mut self) {
+        if let Some(path) = FileDialog::new()
+            .set_title("Load FNF Chart (JSON / BIN / BIN.ZST)")
+            .add_filter("FNF Charts", &["json", "bin", "zst"])
+            .pick_file()
+        {
+            let file_name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let loaded = if file_name.ends_with(".bin.zst") || ext == "zst" {
+                load_compressed_binary(&path)
+            } else if ext == "bin" {
+                load_binary(&path)
+            } else {
+                load_json(&path)
+            };
+            match loaded {
+                Ok(song) => {
+                    self.song = song;
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                    self.current_section = 0;
+                    self.selected_note = None;
+                    self.position_steps = 0.0;
+                    self.scroll_row_offset = 0.0;
+                    self.camera_x_offset = 0.0;
+                    self.sustain_ms = 0.0;
+                    self.sync_audio_to_position();
+                    self.set_status(format!("Loaded {} ({} sections, {} notes).", path.display(), format_count_with_commas(&self.song.notes.len().to_string()), self.total_notes()));
+                }
+                Err(e) => self.set_status(format!("Load failed: {e}")),
+            }
+        }
+    }
+
+    fn minify_json_dialog(&mut self) {
+        if let Some(path) = FileDialog::new().set_title("Select JSON File to Minify").add_filter("JSON", &["json"]).pick_file() {
+            let result = fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())).and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())).and_then(|bytes| fs::write(&path, bytes).map_err(|e| e.to_string()));
+            self.set_status(match result { Ok(()) => format!("Minified {}.", path.display()), Err(e) => format!("Minify failed: {e}") });
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() { return; }
+        // `command` maps to Ctrl on Windows/Linux and Cmd on macOS in egui.
+        // Handle these combinations before the plain Z grid-zoom shortcut.
+        let (undo_pressed, redo_pressed) = ctx.input(|i| {
+            let command = i.modifiers.command;
+            (
+                command && i.key_pressed(Key::Z) && !i.modifiers.shift,
+                command && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z))),
+            )
+        });
+        if undo_pressed { self.undo(); return; }
+        if redo_pressed { self.redo(); return; }
+        let keys = ctx.input(|i| (
+            i.key_pressed(Key::Space), i.key_pressed(Key::E), i.key_pressed(Key::P), i.key_pressed(Key::Z), i.key_pressed(Key::X),
+            i.key_pressed(Key::N), i.key_pressed(Key::M), i.key_pressed(Key::R), i.key_pressed(Key::J), i.key_pressed(Key::K),
+            i.key_pressed(Key::I), i.key_pressed(Key::L), i.key_pressed(Key::W), i.key_pressed(Key::S), i.key_pressed(Key::A), i.key_pressed(Key::D)
+        ));
+        if keys.0 { self.toggle_playback(); }
+        if keys.1 { self.extend_selected(true); }
+        if keys.2 { self.extend_selected(false); }
+        if keys.3 { self.grid_zoom_index = self.grid_zoom_index.saturating_sub(1); }
+        if keys.4 { self.grid_zoom_index = (self.grid_zoom_index + 1).min(GRID_ZOOM_VALUES.len() - 1); }
+        if keys.5 { self.camera_zoom_index = (self.camera_zoom_index + 1).min(CAMERA_ZOOM_VALUES.len() - 1); }
+        if keys.6 { self.camera_zoom_index = self.camera_zoom_index.saturating_sub(1); }
+        if keys.7 { self.swap_sides(); }
+        if keys.8 { self.camera_x_offset = (self.camera_x_offset - self.lane_width()).max(0.0); }
+        if keys.9 { self.scroll_row_offset = (self.scroll_row_offset + 1.0).min(self.grid_rows() as f32 - 1.0); }
+        if keys.10 { self.scroll_row_offset = (self.scroll_row_offset - 1.0).max(0.0); }
+        if keys.11 { self.camera_x_offset += self.lane_width(); }
+        if keys.12 {
+            self.position_steps = (self.position_steps - 1.0).max(0.0);
+            self.jump_to_playhead_section();
+            self.sync_audio_to_position();
+        }
+        if keys.13 {
+            self.position_steps += 1.0;
+            self.jump_to_playhead_section();
+            self.sync_audio_to_position();
+        }
+        if keys.14 { self.move_section(-1); }
+        if keys.15 { self.move_section(1); }
+    }
+
+    fn draw_grid(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_size().max(Vec2::new(250.0, 300.0));
+        let (rect, response) = ui.allocate_exact_size(available, Sense::click());
+        let painter = ui.painter_at(rect);
+        let canvas_bg = Color32::from_rgb(39, 42, 46);
+        painter.rect_filled(rect, 0.0, canvas_bg);
+
+        // These margins and cell sizes mirror ChartGridPanel.gridStartX/gridStartY
+        // and effectiveLaneWidth/effectiveRowHeight in the Java source.
+        let header_h = 60.0;
+        let left_margin = 50.0;
+        let lane_w = self.lane_width();
+        let row_h = self.row_height();
+        let lane_count = self.song.mania.clamp(2, 64);
+        let grid_left = rect.left() + left_margin;
+        let grid_top = rect.top() + header_h;
+        let viewport_right = (rect.right() - 2.0).max(grid_left + 1.0);
+        let world_right = grid_left + lane_count as f32 * lane_w;
+        let grid_right = world_right.min(viewport_right);
+        let grid_rect = Rect::from_min_max(
+            Pos2::new(grid_left, grid_top.min(rect.bottom() - 1.0)),
+            Pos2::new(grid_right.max(grid_left + 1.0), (rect.bottom() - 1.0).max(grid_top + 1.0)),
+        );
+
+        let section_notes = &self.song.notes[self.current_section].notes;
+        let total_notes = self.total_notes();
+        painter.text(
+            Pos2::new(rect.left() + 20.0, rect.top() + 8.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "Section: {} | Camera: {:.2} | Status: {} | Notes: {}",
+                self.current_section,
+                self.scroll_row_offset,
+                if self.is_playing { "PLAYING" } else { "PAUSED" },
+                total_notes
+            ),
+            FontId::proportional(12.0),
+            Color32::from_rgb(225, 228, 232),
+        );
+        painter.text(
+            Pos2::new(rect.left() + 20.0, rect.top() + 26.0),
+            egui::Align2::LEFT_TOP,
+            format!("Mania: {}K ({} total lanes)", lane_count / 2, lane_count),
+            FontId::proportional(12.0),
+            Color32::from_rgb(225, 228, 232),
+        );
+
+        // Paint the source grid tiles with dark-gray tints. Every
+        // four visual rows switches tile, just as ChartGridPanel.paintComponent does.
+        let clipped = painter.with_clip_rect(grid_rect);
+        let visible_rows = ((grid_rect.height() / row_h).ceil() as usize + 2).min(self.grid_rows());
+        let first_row = self.scroll_row_offset.floor().max(0.0) as usize;
+        let last_row = (first_row + visible_rows).min(self.grid_rows());
+        for row in first_row..last_row {
+            let y = grid_rect.top() + (row as f32 - self.scroll_row_offset) * row_h;
+            let cell_h = row_h;
+            let grid_texture = if (row / 4) % 2 == 0 { self.textures.get(2) } else { self.textures.get(3) };
+            for lane in 0..lane_count {
+                let x = grid_left + lane as f32 * lane_w - self.camera_x_offset;
+                let cell = Rect::from_min_size(Pos2::new(x, y), Vec2::new(lane_w, cell_h));
+                if cell.right() < grid_rect.left() || cell.left() > grid_rect.right() {
+                    continue;
+                }
+                if self.show_grid {
+                    if let Some(texture) = grid_texture {
+                        // Keep the source grid tiles, but tint them to two graphite
+                        // shades instead of the original white/light-gray colors.
+                        let tint = if (row / 4) % 2 == 0 {
+                            Color32::from_gray(96)
+                        } else {
+                            Color32::from_gray(85)
+                        };
+                        clipped.image(
+                            texture.id(),
+                            cell,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            tint,
+                        );
+                    } else {
+                        let fill = if (row / 4) % 2 == 0 { Color32::from_gray(72) } else { Color32::from_gray(85) };
+                        clipped.rect_filled(cell, 0.0, fill);
                     }
-                    0x80 | 0x90 => {
-                        if let Some(starts) = active.get_mut(&(channel, data1)) {
-                            if let Some(start) = starts.pop_front() {
-                                push_parsed_note(notes, Note {
-                                    ms: start as f64, end_ms: tick as f64, pitch: data1,
-                                    channel, track: track_index, player_two: false,
-                                })?;
+                    clipped.rect_stroke(cell, 0.0, Stroke::new(0.75_f32, Color32::from_rgb(35, 37, 40)), egui::StrokeKind::Inside);
+                }
+            }
+        }
+
+        // Blue divider between the two sides for every supported key mode (1K–32K per side).
+        // The split is always at the midpoint of the active lane range, not hard-coded to 4K.
+        let separator_x = grid_left + (lane_count as f32 / 2.0) * lane_w - self.camera_x_offset;
+        clipped.line_segment(
+            [Pos2::new(separator_x, grid_rect.top()), Pos2::new(separator_x, grid_rect.bottom())],
+            Stroke::new(3.0_f32, Color32::from_rgb(50, 145, 255)),
+        );
+
+        // Character icons sit directly above lanes 2 and 6, at the original 50x50 size.
+        if lane_count == 8 && self.textures.len() >= 2 {
+            let left_texture = if self.song.notes[self.current_section].must_hit_section { &self.textures[0] } else { &self.textures[1] };
+            let right_texture = if self.song.notes[self.current_section].must_hit_section { &self.textures[1] } else { &self.textures[0] };
+            for (x, texture) in [
+                (grid_left + 2.0 * lane_w - self.camera_x_offset, left_texture),
+                (grid_left + 6.0 * lane_w - self.camera_x_offset, right_texture),
+            ] {
+                let dest = Rect::from_center_size(Pos2::new(x, grid_top - 25.0), Vec2::new(50.0, 50.0));
+                painter.image(texture.id(), dest, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+        }
+
+        let step_ms = self.display_step_ms().max(0.0001);
+        let alpha = (self.note_opacity * 255.0).clamp(0.0, 255.0) as u8;
+
+        // Fully transparent means no note work at all. Setting the image tint alpha
+        // to zero still creates egui shapes and walks the chart every frame, which can
+        // become expensive for very dense charts. Keep the grid, playhead and input active.
+        if alpha > 0 {
+            const MAX_COMPRESSED_SPRITE_SAMPLES: usize = 4;
+            let visible_rows = grid_rect.height() / row_h.max(1.0);
+            for pattern in self.song.compressed_patterns.iter().filter(|p| p.section_index == self.current_section) {
+                if pattern.lane_from >= lane_count || pattern.lane_to >= lane_count || pattern.rows == 0 {
+                    continue;
+                }
+                let pattern_start_row = (pattern.start_ms / step_ms) as f32;
+                let row_stride = (pattern.row_step_ms / step_ms) as f32;
+                if !row_stride.is_finite() || row_stride <= 0.0 {
+                    continue;
+                }
+
+                // Restrict work to rows that overlap the current viewport, with one-row
+                // padding for note sprites that partially overlap a clip boundary.
+                let first_visible = (((self.scroll_row_offset - pattern_start_row - 1.0) / row_stride)
+                    .floor().max(0.0) as usize).min(pattern.rows);
+                let last_visible = (((self.scroll_row_offset + visible_rows + 1.0 - pattern_start_row) / row_stride)
+                    .ceil().max(0.0) as usize).min(pattern.rows);
+                if first_visible >= last_visible { continue; }
+
+                let density = pattern.density.parse::<usize>().unwrap_or(usize::MAX);
+                let sample_count = density.max(1).min(MAX_COMPRESSED_SPRITE_SAMPLES);
+                for lane in pattern.lane_from..=pattern.lane_to {
+                    let x = grid_left + lane as f32 * lane_w - self.camera_x_offset;
+                    // Skip offscreen lanes before creating any image draw calls.
+                    if x + lane_w < grid_rect.left() || x > grid_rect.right() { continue; }
+                    let texture = if self.textures.len() >= 8 {
+                        Some(&self.textures[4 + (lane % 4)])
+                    } else {
+                        None
+                    };
+                    for row_index in first_visible..last_visible {
+                        let display_row = pattern_start_row + row_index as f32 * row_stride;
+                        let base_y = grid_top + (display_row - self.scroll_row_offset) * row_h;
+                        for sample in 0..sample_count {
+                            // Evenly sample the represented density across the row. A very
+                            // large count still produces recognizable source note sprites.
+                            let fraction = sample as f32 / sample_count as f32;
+                            if row_index as f64 + fraction as f64 >= pattern.strength_rows {
+                                continue;
+                            }
+                            let note_rect = Rect::from_min_size(
+                                Pos2::new(x, base_y + fraction * row_h),
+                                Vec2::new(lane_w, row_h),
+                            );
+                            if note_rect.bottom() < grid_rect.top() || note_rect.top() > grid_rect.bottom() {
+                                continue;
+                            }
+                            if let Some(texture) = texture {
+                                clipped.image(
+                                    texture.id(),
+                                    note_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(alpha),
+                                );
+                            } else {
+                                // Fallback only if an embedded image failed to load; don't
+                                // reintroduce the old blue rectangle placeholder.
+                                clipped.rect_filled(
+                                    note_rect.shrink(2.0),
+                                    1.0,
+                                    Color32::from_white_alpha(alpha),
+                                );
                             }
                         }
                     }
-                    _ => {}
                 }
             }
-            0xff => {
-                // Meta events are ignored except tempo. Running status remains available
-                // across meta events, as commonly encoded by Standard MIDI Files.
-                let meta_type = read_track_byte(reader, &mut remaining)?;
-                let payload_len = read_track_vlq(reader, &mut remaining)? as u64;
-                if meta_type == 0x51 && payload_len == 3 {
-                    let mut bytes = [0u8; 3];
-                    read_track_data(reader, &mut remaining, &mut bytes)?;
-                    let tempo = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
-                    if tempo > 0 { push_tempo_event(tempo_events, (tick, tempo))?; }
+            for (idx, note) in section_notes.iter().enumerate() {
+                if note.lane >= lane_count {
+                    continue;
+                }
+                let display_row = (note.time_ms / step_ms) as f32;
+                let y = grid_top + (display_row - self.scroll_row_offset) * row_h;
+                let x = grid_left + note.lane as f32 * lane_w - self.camera_x_offset;
+                let note_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(lane_w, row_h));
+                if note_rect.bottom() < grid_rect.top() || note_rect.top() > grid_rect.bottom()
+                    || note_rect.right() < grid_rect.left() || note_rect.left() > grid_rect.right() {
+                    continue;
+                }
+                if note.sustain_ms > 0.0 {
+                    let sustain_grids = note.sustain_ms / step_ms;
+                    let tail_height = ((sustain_grids - 0.5).max(0.0) as f32 * row_h).max(0.0);
+                    let body_width = (lane_w / 3.0).max(1.0);
+                    let tail = Rect::from_min_size(
+                        Pos2::new(x + body_width, y + row_h * 0.5),
+                        Vec2::new(body_width, tail_height),
+                    );
+                    clipped.rect_filled(tail, 0.0, Color32::from_rgba_unmultiplied(0, 255, 0, 150));
+                }
+                if self.textures.len() >= 8 {
+                    let arrow_tex = &self.textures[4 + (note.lane % 4)];
+                    let tint = if Some(idx) == self.selected_note {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+                    } else {
+                        Color32::from_white_alpha(alpha)
+                    };
+                    clipped.image(arrow_tex.id(), note_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
                 } else {
-                    skip_track_bytes(reader, &mut remaining, payload_len)?;
-                }
-                if meta_type == 0x2f {
-                    // End-of-track marks the logical end. Skip any malformed padding
-                    // so the next chunk starts at the correct byte offset.
-                    let trailing_bytes = remaining;
-                    skip_track_bytes(reader, &mut remaining, trailing_bytes)?;
-                    break;
+                    clipped.rect_filled(note_rect, 0.0, Color32::from_white_alpha(alpha));
                 }
             }
-            0xf0 | 0xf7 => {
-                let payload_len = read_track_vlq(reader, &mut remaining)? as u64;
-                skip_track_bytes(reader, &mut remaining, payload_len)?;
-                running_status = None;
-            }
-            0xf1 | 0xf3 => {
-                let _ = read_track_data_byte(reader, &mut remaining)?;
-            }
-            0xf2 => {
-                let _ = read_track_data_byte(reader, &mut remaining)?;
-                let _ = read_track_data_byte(reader, &mut remaining)?;
-            }
-            // System real-time and tune-request events have no payload in a MIDI file.
-            0xf6 | 0xf8..=0xfe => {}
-            _ => return Err(format!("Unsupported or malformed MIDI status byte 0x{status:02X}.")),
+
         }
-    }
 
-    for ((channel, pitch), starts) in active {
-        for start in starts {
-            push_parsed_note(notes, Note {
-                ms: start as f64, end_ms: tick as f64, pitch,
-                channel, track: track_index, player_two: false,
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn parse_midi(path: &Path) -> Result<MidiInfo, String> {
-    // Stream events from disk instead of allocating both the entire file and a
-    // parsed event tree. This keeps the input-size cost close to the final note list.
-    let file = File::open(path).map_err(|e| format!("Couldn't open MIDI: {e}"))?;
-    let file_size = file.metadata().map_err(|e| format!("Couldn't inspect MIDI file: {e}"))?.len();
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-
-    let mut chunk_header = [0u8; 8];
-    reader.read_exact(&mut chunk_header).map_err(|_| "This file is too short to be a Standard MIDI File.".to_string())?;
-    if &chunk_header[..4] != b"MThd" {
-        return Err("This file doesn't start with a Standard MIDI header (MThd).".into());
-    }
-    let header_len = u32::from_be_bytes(chunk_header[4..8].try_into().unwrap()) as u64;
-    if header_len < 6 { return Err("Malformed MIDI: the header chunk is shorter than six bytes.".into()); }
-    let mut header = [0u8; 6];
-    reader.read_exact(&mut header).map_err(|_| "Malformed MIDI: truncated header chunk.".to_string())?;
-    let format = u16::from_be_bytes([header[0], header[1]]);
-    let declared_tracks = u16::from_be_bytes([header[2], header[3]]);
-    let division = u16::from_be_bytes([header[4], header[5]]);
-    if format > 1 {
-        return Err("MIDI format 2 (independent sequences) isn't supported; save as format 0 or 1.".into());
-    }
-    if declared_tracks == 0 { return Err("Malformed MIDI: the header declares zero tracks.".into()); }
-    if division & 0x8000 != 0 {
-        return Err("SMPTE-timed MIDI files aren't supported yet. Export with PPQ timing.".into());
-    }
-    let ppq = (division & 0x7fff) as f64;
-    if ppq <= 0.0 { return Err("This MIDI has an invalid ticks-per-quarter value.".into()); }
-    stream_skip(&mut reader, header_len - 6)?;
-
-    let mut notes: Vec<Note> = Vec::new();
-    // A small initial reservation reduces growth churn without reserving memory
-    // proportional to a potentially huge MIDI file's byte size.
-    let initial_note_capacity = (file_size / 4096).min(262_144).max(1) as usize;
-    notes.try_reserve(initial_note_capacity).map_err(|_| {
-        "Not enough memory to start parsing this MIDI. Close other applications or use a machine with more RAM.".to_string()
-    })?;
-    let mut tempo_events: Vec<(u64, u32)> = Vec::with_capacity(16);
-    let mut parsed_tracks = 0u32;
-    while parsed_tracks < u32::from(declared_tracks) {
-        reader.read_exact(&mut chunk_header).map_err(|_| {
-            format!("Malformed MIDI: found only {parsed_tracks} of {declared_tracks} declared track chunks.")
-        })?;
-        let chunk_len = u32::from_be_bytes(chunk_header[4..8].try_into().unwrap()) as u64;
-        if &chunk_header[..4] == b"MTrk" {
-            parse_midi_track(&mut reader, chunk_len, parsed_tracks, &mut notes, &mut tempo_events)?;
-            parsed_tracks += 1;
-        } else {
-            // Permit non-track chunks between tracks while avoiding loading their data.
-            stream_skip(&mut reader, chunk_len)?;
-        }
-    }
-
-    if notes.is_empty() { return Err("This MIDI has no note events to chart.".into()); }
-    tempo_events.sort_by_key(|x| x.0);
-    tempo_events.dedup_by_key(|x| x.0);
-    if tempo_events.first().map(|x| x.0) != Some(0) { tempo_events.insert(0, (0, 500_000)); }
-    let tempo_segments = build_tempo_segments(&tempo_events, ppq);
-    let mut max_ms: f64 = 0.0;
-    for note in &mut notes {
-        let start_tick = note.ms as u64;
-        let end_tick = note.end_ms as u64;
-        note.ms = ticks_ms_fast(start_tick, ppq, &tempo_segments);
-        note.end_ms = ticks_ms_fast(end_tick, ppq, &tempo_segments);
-        max_ms = max_ms.max(note.end_ms);
-    }
-    let bpm = 60_000_000.0 / tempo_events[0].1 as f64;
-    let note_count = notes.len();
-    Ok(MidiInfo { notes, note_count, bpm, tracks: parsed_tracks as usize, duration: max_ms })
-}
-
-fn build_tempo_segments(events: &[(u64, u32)], ppq: f64) -> Vec<(u64, u32, f64)> {
-    let mut segments = Vec::with_capacity(events.len());
-    let mut last_tick = 0u64;
-    let mut elapsed_ms = 0.0;
-    let mut us_per_beat = 500_000u32;
-    for &(tick, next_tempo) in events {
-        if tick > last_tick {
-            elapsed_ms += (tick - last_tick) as f64 * us_per_beat as f64 / ppq / 1000.0;
-            last_tick = tick;
-        }
-        us_per_beat = next_tempo;
-        if segments.last().map(|s: &(u64, u32, f64)| s.0 == tick).unwrap_or(false) {
-            if let Some(last) = segments.last_mut() { *last = (tick, us_per_beat, elapsed_ms); }
-        } else {
-            segments.push((tick, us_per_beat, elapsed_ms));
-        }
-    }
-    if segments.is_empty() { segments.push((0, 500_000, 0.0)); }
-    segments
-}
-
-fn ticks_ms_fast(tick: u64, ppq: f64, segments: &[(u64, u32, f64)]) -> f64 {
-    let index = segments.partition_point(|segment| segment.0 <= tick).saturating_sub(1);
-    let (start_tick, us_per_beat, start_ms) = segments[index];
-    start_ms + tick.saturating_sub(start_tick) as f64 * us_per_beat as f64 / ppq / 1000.0
-}
-
-fn lane(p:u8, min:u8, max:u8, mapping:Mapping)->i32 {
-    match mapping {
-        Mapping::AccurateRanges => match p { 103=>3,104=>2,106=>1,107=>0,0..=63=>0,64..=68=>1,69..=74=>2,_=>3 },
-        Mapping::Adaptive => {
-            if max.saturating_sub(min)<=6 { (p%4) as i32 } else { (((p-min) as f64/(max-min) as f64*3.999).floor() as i32).clamp(0,3) }
-        }
-        Mapping::SmartBalance => (p as i32 - min as i32).rem_euclid(4),
-        // SniffPlacement / MoreAccurate are side-aware; callers use sniff_lane.
-        Mapping::SniffPlacement | Mapping::MoreAccurate => sniff_lane(p, false),
-        Mapping::Jordans => jordans_base_lane(p, false),
-    }
-}
-
-/// SNIFF / Sonorous fixed pitch → lane map.
-///
-/// Opponent keys (B7–G♯7):
-///   B7  (107) → left  (0)
-///   A♯7 (106) → down  (1)
-///   A7  (105) → up    (2)
-///   G♯7 (104) → right (3)
-///
-/// Player keys (G7–E7):
-///   G7  (103) → left  (0)
-///   F♯7 (102) → down  (1)
-///   F7  (101) → up    (2)
-///   E7  (100) → right (3)
-fn sniff_lane(pitch: u8, _opponent: bool) -> i32 {
-    match pitch {
-        107 | 103 => 0, // B7 / G7   left
-        106 | 102 => 1, // A♯7 / F♯7 down
-        105 | 101 => 2, // A7 / F7   up
-        104 | 100 => 3, // G♯7 / E7  right
-        p => (p as i32).rem_euclid(4),
-    }
-}
-
-/// SNIFF side detection.
-/// Two-MIDI mode: MIDI 1 is always the player and MIDI 2 is always the
-/// opponent (the file the user picked decides the side).
-/// Single-MIDI mode: B7–G♯7 (104–107) is the opponent side and G7–E7
-/// (100–103) is the player side; other pitches fall back to channel/track.
-fn sniff_is_opponent(note: &Note, dual: bool) -> bool {
-    if dual {
-        return note.player_two;
-    }
-    match note.pitch {
-        104..=107 => true,
-        100..=103 => false,
-        _ => note.channel == 1 || note.track % 2 == 1,
-    }
-}
-
-/// More Accurate side detection from pitch alone (Sonorous / SNIFF ver.7 style).
-/// 104–107 → opponent, 100–103 → player. Outside that, fall back to dual/file flags.
-fn more_accurate_is_opponent(note: &Note, dual: bool) -> bool {
-    match note.pitch {
-        104..=107 => true,  // B7–G♯7 opponent charting keys
-        100..=103 => false, // G7–E7 player charting keys
-        _ => {
-            // Outside the eight charting keys: dual-MIDI ownership, else channel/track.
-            note.player_two || (dual && (note.channel == 1 || note.track % 2 == 1))
-        }
-    }
-}
-
-/// Base lane 0–3 for More Accurate (pitch → direction only).
-fn more_accurate_base_lane(pitch: u8) -> i32 {
-    match pitch {
-        // Opponent keys
-        107 => 0,
-        106 => 1,
-        105 => 2,
-        104 => 3,
-        // Player keys
-        103 => 0,
-        102 => 1,
-        101 => 2,
-        100 => 3,
-        // Anything else: still land in 0–3
-        p => (p as i32).rem_euclid(4),
-    }
-}
-
-/// Jordans Mapping — reverse-engineered from Sonorous (SNIFF ver.7) vs
-/// Player-2.mid / Bambi-2.mid. Dominant pitch→lane votes from aligned notes.
-/// Side is still dual-MIDI (MIDI1=player, MIDI2=opponent) + section mustHit.
-fn jordans_base_lane(pitch: u8, opponent: bool) -> i32 {
-    if opponent {
-        // Bambi / opponent side (from Sonorous correlation)
-        match pitch {
-            87 | 97 => 0,
-            89 => 0, // majority across full chart; dense streams sometimes vote 2
-            90 => 1,
-            91 | 93 | 98 | 110 => 1,
-            92 | 94 => 2,
-            95 | 96 => 3,
-            // Musical mid-range fallback: same as player-ish layout
-            72 => 0,
-            73 | 76 | 77 => 1,
-            79 | 80 => 0,
-            81 => 1,
-            83 | 84 => 0,
-            85 => 1,
-            88 => 0,
-            100 => 0,
-            107 => 3,
-            108 => 0,
-            111 => 3,
-            p => (p as i32).rem_euclid(4),
-        }
-    } else {
-        // Player side
-        match pitch {
-            67 => 2,
-            68 => 3,
-            69 => 0,
-            71 => 1,
-            72 => 2,
-            74 => 0,
-            77 => 3,
-            78 | 79 => 2,
-            80 | 84 => 0,
-            81 | 85 => 1,
-            100 => 0,
-            p => (p as i32).rem_euclid(4),
-        }
-    }
-}
-
-fn balanced_pitch_map(notes: &[Note]) -> [i32; 128] {
-    let mut frequencies = [0u64; 128];
-    for note in notes {
-        frequencies[note.pitch as usize] = frequencies[note.pitch as usize].saturating_add(1);
-    }
-    let mut ranked: Vec<(u8, u64)> = frequencies.iter().enumerate()
-        .filter_map(|(pitch, &count)| if count > 0 { Some((pitch as u8, count)) } else { None })
-        .collect();
-    // This matches MIDI2Psych's greedy histogram-balancing mapper: map common pitches
-    // first, always breaking ties by lower pitch and then lower lane index.
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut lane_loads = [0u64; 4];
-    let mut pitch_map = [0i32; 128];
-    for (pitch, count) in ranked {
-        let target = (0..4).min_by_key(|&lane_idx| lane_loads[lane_idx]).unwrap_or(0);
-        pitch_map[pitch as usize] = target as i32;
-        lane_loads[target] = lane_loads[target].saturating_add(count);
-    }
-    pitch_map
-}
-
-fn midi2psych_lane(note: &Note, pitch_map: &[i32; 128], dual: bool) -> i32 {
-    pitch_map[note.pitch as usize] + if dual && note.player_two { 4 } else { 0 }
-}
-
-fn apply_midi2psych_placement(notes: &mut [Note], bpm: f64, dual: bool, pitch_map: &[i32; 128]) {
-    if notes.len() < 2 { return; }
-    // Sort in-place by lane and time, so collision placement is linear after the sort
-    // and doesn't need a second 50-million-entry index array.
-    if notes.len() > 10_000 {
-        notes.par_sort_unstable_by(|a, b| {
-            midi2psych_lane(a, pitch_map, dual).cmp(&midi2psych_lane(b, pitch_map, dual))
-                .then(a.ms.total_cmp(&b.ms))
-                .then(a.pitch.cmp(&b.pitch))
-        });
-    } else {
-        notes.sort_unstable_by(|a, b| {
-            midi2psych_lane(a, pitch_map, dual).cmp(&midi2psych_lane(b, pitch_map, dual))
-                .then(a.ms.total_cmp(&b.ms))
-                .then(a.pitch.cmp(&b.pitch))
-        });
-    }
-    let section_ms = (60_000.0 / bpm.max(1.0)) * 4.0;
-    let epsilon = 0.001;
-    let mut start = 0usize;
-    while start < notes.len() {
-        let lane_id = midi2psych_lane(&notes[start], pitch_map, dual);
-        let current_time = notes[start].ms;
-        let mut end = start + 1;
-        while end < notes.len()
-            && midi2psych_lane(&notes[end], pitch_map, dual) == lane_id
-            && (notes[end].ms - current_time).abs() < epsilon
-        {
-            end += 1;
-        }
-        if end - start > 1 && end < notes.len()
-            && midi2psych_lane(&notes[end], pitch_map, dual) == lane_id
-        {
-            let next_time = notes[end].ms;
-            let same_section = (current_time / section_ms).floor() == (next_time / section_ms).floor();
-            if same_section && next_time > current_time {
-                let step = (next_time - current_time) / ((end - start + 1) as f64);
-                for idx in start..end {
-                    let shifted_time = current_time + step * ((idx - start + 1) as f64);
-                    let delta = shifted_time - notes[idx].ms;
-                    notes[idx].ms = shifted_time;
-                    // Keep the sustain duration unchanged while shifting note-on time.
-                    notes[idx].end_ms += delta;
-                }
+        if self.is_playing {
+            let section_global_start = self.section_start_ms(self.current_section);
+            let playhead_row = ((self.position_steps * self.storage_step_ms() - section_global_start).max(0.0) / step_ms) as f32;
+            let y = grid_top + (playhead_row - self.scroll_row_offset) * row_h;
+            if y >= grid_rect.top() && y <= grid_rect.bottom() {
+                clipped.line_segment(
+                    [Pos2::new(grid_rect.left(), y), Pos2::new(grid_rect.right(), y)],
+                    Stroke::new(3.0_f32, Color32::YELLOW),
+                );
             }
         }
-        start = end;
-    }
-    if notes.len() > 10_000 {
-        notes.par_sort_unstable_by(|a, b| a.ms.total_cmp(&b.ms).then(a.pitch.cmp(&b.pitch)));
-    } else {
-        notes.sort_unstable_by(|a, b| a.ms.total_cmp(&b.ms).then(a.pitch.cmp(&b.pitch)));
-    }
-}
 
-// Faithful port of MIDI2Psych's collision-placement pass from
-// src/psych_converter.cpp::redistributeSimultaneousNotes.
-// The C++ implementation sorts by time then lane, groups contiguous same-lane
-// notes within 1 ms, and moves collisions evenly toward the next note in that
-// lane only when both notes remain in the same four-beat section.
-fn apply_midi2psych_exact_placement(notes: &mut [Note], bpm: f64, dual: bool, pitch_map: &[i32; 128]) {
-    if notes.len() < 2 { return; }
-
-    let lane_of = |n: &Note| midi2psych_lane(n, pitch_map, dual);
-    let sort_by_time = |a: &Note, b: &Note| {
-        a.ms.total_cmp(&b.ms)
-            .then(lane_of(a).cmp(&lane_of(b)))
-    };
-
-    if notes.len() > 10_000 {
-        notes.par_sort_unstable_by(sort_by_time);
-    } else {
-        notes.sort_unstable_by(sort_by_time);
-    }
-
-    let section_ms = (60_000.0 / bpm.max(1.0)) * 4.0;
-    const EPSILON_MS: f64 = 0.001;
-    let mut i = 0usize;
-    while i < notes.len() {
-        let current_lane = lane_of(&notes[i]);
-        let current_time = notes[i].ms;
-        let group_start = i;
-        let mut group_end = i + 1;
-
-        while group_end < notes.len()
-            && lane_of(&notes[group_end]) == current_lane
-            && (notes[group_end].ms - current_time).abs() < EPSILON_MS
-        {
-            group_end += 1;
-        }
-
-        if group_end - group_start > 1 {
-            let mut next_same_idx = group_end;
-            while next_same_idx < notes.len() && lane_of(&notes[next_same_idx]) != current_lane {
-                next_same_idx += 1;
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.0 {
+                let max_scroll = self.grid_rows().saturating_sub(1) as f32;
+                self.scroll_row_offset = (self.scroll_row_offset - scroll / row_h).clamp(0.0, max_scroll);
             }
-
-            if next_same_idx < notes.len() {
-                let next_time = notes[next_same_idx].ms;
-                let current_section = (current_time / section_ms).floor();
-                let next_section = (next_time / section_ms).floor();
-
-                if current_section == next_section && next_time > current_time {
-                    let group_size = group_end - group_start;
-                    let time_step = (next_time - current_time) / (group_size + 1) as f64;
-                    for j in group_start..group_end {
-                        let shifted_time = current_time + time_step * (j - group_start + 1) as f64;
-                        let delta = shifted_time - notes[j].ms;
-                        notes[j].ms = shifted_time;
-                        // Rust stores sustain end timestamps, while MIDI2Psych stores
-                        // durations. Shift both endpoints to preserve hold length.
-                        notes[j].end_ms += delta;
+        }
+        if response.clicked() || response.secondary_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if grid_rect.contains(pos) {
+                    let lane = ((pos.x - grid_left + self.camera_x_offset) / lane_w).floor().max(0.0) as usize;
+                    // Keep fractional row precision for hit-testing off-grid notes.
+                    // click_grid itself still snaps newly placed notes to whole rows.
+                    let row = ((pos.y - grid_top) / row_h + self.scroll_row_offset).max(0.0) as f64;
+                    if lane < lane_count {
+                        self.click_grid(lane, row, response.secondary_clicked());
                     }
                 }
             }
         }
-        i = group_end;
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(75, 79, 84)), egui::StrokeKind::Inside);
     }
 
-    // The reference C++ pass leaves the vector in its pre-placement order.
-    // Re-sort here after reproducing its timestamp edits so section serialization
-    // remains chronologically ordered, which the Rust exporter relies on.
-    if notes.len() > 10_000 {
-        notes.par_sort_unstable_by(sort_by_time);
-    } else {
-        notes.sort_unstable_by(sort_by_time);
-    }
-}
-
-fn is_more_accurate(plan: &PendingExport) -> bool {
-    plan.style == Style::MoreAccurate || plan.mapping == Mapping::MoreAccurate
-}
-
-fn is_jordans(plan: &PendingExport) -> bool {
-    plan.style == Style::Jordans || plan.mapping == Mapping::Jordans
-}
-
-fn is_sniff_only(plan: &PendingExport) -> bool {
-    (plan.style == Style::Sniff || plan.mapping == Mapping::SniffPlacement)
-        && !is_more_accurate(plan)
-        && !is_jordans(plan)
-}
-
-fn is_sniff_family(plan: &PendingExport) -> bool {
-    is_more_accurate(plan) || is_sniff_only(plan) || is_jordans(plan)
-}
-
-fn note_is_opponent(note: &Note, plan: &PendingExport) -> bool {
-    note.player_two || (plan.dual && (note.channel == 1 || note.track % 2 == 1))
-}
-
-fn mapped_base_lane(note: &Note, plan: &PendingExport, pitch_map: &[i32; 128], min: u8, max: u8) -> i32 {
-    if is_jordans(plan) {
-        // Jordans: Sonorous-derived pitch tables, side from dual-MIDI ownership.
-        return jordans_base_lane(note.pitch, note_is_opponent(note, plan));
-    }
-    // More Accurate: lane from the 8 high charting keys only.
-    if is_more_accurate(plan) {
-        return more_accurate_base_lane(note.pitch);
-    }
-    // SNIFF: side comes from the pitch keys, not only the file.
-    if is_sniff_only(plan) {
-        return sniff_lane(note.pitch, sniff_is_opponent(note, plan.dual));
-    }
-    let mut mapped = if matches!(plan.style, Style::Midi2PsychMapping | Style::Midi2PsychExact) || plan.mapping == Mapping::SmartBalance {
-        pitch_map[note.pitch as usize]
-    } else {
-        lane(note.pitch, min, max, plan.mapping)
-    };
-    if plan.style == Style::Stream {
-        mapped = (mapped + ((note.ms / 150.0).floor() as i32 % 4)).rem_euclid(4);
-    } else if plan.style == Style::ChordFriendly {
-        mapped = lane(note.pitch, min, max, Mapping::Adaptive);
-    }
-    mapped
-}
-
-fn output_lane(note: &Note, plan: &PendingExport, pitch_map: &[i32; 128], min: u8, max: u8, must_hit_section: bool) -> i32 {
-    let mapped = mapped_base_lane(note, plan, pitch_map, min, max);
-    if matches!(plan.style, Style::Midi2PsychMapping | Style::Midi2PsychExact) && plan.dual {
-        if must_hit_section {
-            if note.player_two { mapped + 4 } else { mapped }
-        } else if note.player_two { mapped } else { mapped + 4 }
-    } else if is_jordans(plan) && plan.dual {
-        // Jordans / Sonorous: section-aware orientation (same as SNIFF ver.7 charts).
-        let is_opponent = note_is_opponent(note, plan);
-        if must_hit_section {
-            if is_opponent { mapped + 4 } else { mapped }
-        } else if is_opponent {
-            mapped
-        } else {
-            mapped + 4
-        }
-    } else if is_more_accurate(plan) {
-        let is_opponent = more_accurate_is_opponent(note, plan.dual);
-        if must_hit_section {
-            if is_opponent { mapped + 4 } else { mapped }
-        } else if is_opponent {
-            mapped
-        } else {
-            mapped + 4
-        }
-    } else if is_sniff_only(plan) {
-        let is_opponent = sniff_is_opponent(note, plan.dual);
-        if must_hit_section {
-            if is_opponent { mapped + 4 } else { mapped }
-        } else if is_opponent {
-            mapped
-        } else {
-            mapped + 4
-        }
-    } else if is_jordans(plan) {
-        mapped
-    } else {
-        let is_opponent = if matches!(plan.style, Style::Midi2PsychMapping | Style::Midi2PsychExact) {
-            plan.dual && note.player_two
-        } else {
-            plan.dual && (note.channel == 1 || note.track % 2 == 1)
-        };
-        if is_opponent { mapped + 4 } else { mapped }
-    }
-}
-
-fn section_for(ms: f64, section_ms: f64) -> usize {
-    (ms / section_ms).floor().max(0.0) as usize
-}
-
-fn pitch_bounds(notes: &[Note]) -> (u8, u8) {
-    let mut min_pitch = u8::MAX;
-    let mut max_pitch = 0u8;
-    for note in notes {
-        min_pitch = min_pitch.min(note.pitch);
-        max_pitch = max_pitch.max(note.pitch);
-    }
-    if notes.is_empty() { (0, 127) } else { (min_pitch, max_pitch) }
-}
-
-fn write_chart_json<W: Write>(
-    writer: &mut W,
-    plan: &PendingExport,
-    notes: &[Note],
-    pitch_map: &[i32; 128],
-    min_pitch: u8,
-    max_pitch: u8,
-    compact_sections: bool,
-    output_song_id: &str,
-) -> io::Result<()> {
-    if notes.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "No notes were selected."));
-    }
-    let section_ms = (60_000.0 / plan.bpm.max(1.0)) * 4.0;
-    let first_note_section = section_for(notes[0].ms, section_ms);
-    let last_note_section = section_for(notes[notes.len() - 1].ms, section_ms);
-    // Split files start at their first used section rather than writing thousands of
-    // leading empty sections. Unsplit charts retain the classic section-zero origin.
-    let start_section = if compact_sections { first_note_section } else { 0 };
-
-    writer.write_all(b"{\"song\":{\"song\":")?;
-    serde_json::to_writer(&mut *writer, output_song_id)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    writer.write_all(b",\"notes\":[")?;
-
-    let mut note_idx = 0usize;
-    let mut last_must_hit = true;
-    for section_idx in start_section..=last_note_section {
-        if section_idx > start_section { writer.write_all(b",")?; }
-        let section_start = note_idx;
-        while note_idx < notes.len() && section_for(notes[note_idx].ms, section_ms) == section_idx {
-            note_idx += 1;
-        }
-        let section_end = note_idx;
-        let must_hit_section = if is_jordans(plan) && plan.dual {
-            // Jordans: dual-MIDI ownership counts (Player.mid vs Bambi/opponent.mid).
-            if section_start == section_end {
-                last_must_hit
-            } else {
-                let p1_count = notes[section_start..section_end].iter().filter(|n| !n.player_two).count();
-                let p2_count = section_end - section_start - p1_count;
-                last_must_hit = p1_count >= p2_count;
-                last_must_hit
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let tabs = ["Charting", "Data", "Events", "Note", "Spamming", "Optimiser", "Section", "Song", "Controls"];
+        ui.horizontal(|ui| {
+            for tab in tabs {
+                let selected = self.tab == tab;
+                let response = ui.selectable_label(selected, tab);
+                // Thin neutral borders keep the tabs visible against the dark theme.
+                ui.painter().rect_stroke(
+                    response.rect,
+                    0.0,
+                    Stroke::new(0.8_f32, Color32::from_rgb(81, 86, 92)),
+                    egui::StrokeKind::Inside,
+                );
+                if response.clicked() { self.tab = tab.into(); }
             }
-        } else if is_more_accurate(plan) || is_sniff_only(plan) {
-            if section_start == section_end {
-                last_must_hit
-            } else {
-                let p1_count = notes[section_start..section_end]
-                    .iter()
-                    .filter(|n| {
-                        !(if is_sniff_only(plan) {
-                            sniff_is_opponent(n, plan.dual)
+        });
+        ui.separator();
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        self.tab_bar(ui);
+        let active_tab = self.tab.clone();
+        match active_tab.as_str() {
+            "Charting" => {
+                let content = ui.available_rect_before_wrap();
+                let margin = 10.0;
+                let row_height = ((content.height() - margin * 2.0) / 6.0).max(30.0);
+                let row_width = (content.width() - margin * 2.0).max(80.0);
+                let mut y = content.top() + margin;
+                let make_row = |y: f32, h: f32| Rect::from_min_size(
+                    Pos2::new(content.left() + margin, y + ((h - 26.0) * 0.5).max(0.0)),
+                    Vec2::new(row_width, 26.0));
+                ui.put(make_row(y, row_height), egui::Checkbox::new(&mut self.metronome_enabled, RichText::new("Metronome Enabled").strong())); y += row_height;
+                ui.put(make_row(y, row_height), egui::Checkbox::new(&mut self.disable_autoscroll, RichText::new("Disable Autoscroll").strong())); y += row_height;
+                ui.put(make_row(y, row_height), egui::Checkbox::new(&mut self.show_grid, RichText::new("Show Grid").strong())); y += row_height;
+                ui.put(make_row(y, row_height), egui::Checkbox::new(&mut self.save_undos, RichText::new("Save Undos").strong())); y += row_height;
+                ui.put(make_row(y, row_height), egui::Label::new(RichText::new("Playback Rate:").strong())); y += row_height;
+                ui.put(make_row(y, row_height), egui::Slider::new(&mut self.playback_rate, 0.25..=4.0).suffix("×"));
+            }
+            "Data" => {
+                ui.label("Song Credit:"); ui.text_edit_singleline(&mut self.song_credit);
+                ui.label("Credit Icon:"); ui.text_edit_singleline(&mut self.credit_icon);
+                ui.checkbox(&mut self.disable_note_rgb, "Disable Note RGB");
+                ui.label("These fields mirror the original editor's auxiliary data tab.");
+            }
+            "Events" => {
+                egui::ComboBox::from_label("Event").selected_text(&self.event_type).show_ui(ui, |ui| { for s in ["---", "Hey!", "Camera Flash", "Play Animation"] { ui.selectable_value(&mut self.event_type, s.to_string(), s); } });
+                ui.label("Value 1:"); ui.text_edit_singleline(&mut self.event_value1);
+                ui.label("Value 2:"); ui.text_edit_singleline(&mut self.event_value2);
+                if ui.button("Add Event").clicked() { self.events.push((self.event_type.clone(), self.event_value1.clone(), self.event_value2.clone())); self.set_status("Added an editor event (not serialized by the original chart format)."); }
+                ui.separator(); for (i, ev) in self.events.iter().enumerate() { ui.label(format!("{}. {} | {} | {}", i+1, ev.0, ev.1, ev.2)); }
+            }
+            "Note" => {
+                ui.label("Sustain Length (ms):");
+                let mut selected_sustain = self.selected_note().map(|n| n.sustain_ms).unwrap_or(self.sustain_ms);
+                if ui.add(egui::DragValue::new(&mut selected_sustain).speed(10.0).range(0.0..=500_000.0)).changed() {
+                    if self.selected_note.is_some() { self.record_undo(); }
+                    self.sustain_ms = selected_sustain;
+                    if let Some(i) = self.selected_note { if let Some(note) = self.song.notes[self.current_section].notes.get_mut(i) { note.sustain_ms = selected_sustain; } }
+                }
+                ui.label("Strum Time (ms):");
+                let mut strum_time = self.selected_note().map(|n| format!("{:.2}", self.section_start_ms(self.current_section) + n.time_ms)).unwrap_or_else(|| "—".into());
+                ui.add_enabled(false, egui::TextEdit::singleline(&mut strum_time));
+                egui::ComboBox::from_label("Note Type").selected_text(&self.note_type).show_ui(ui, |ui| { for s in ["Default", "Alt Animation", "Mine", "Hurt Note"] { ui.selectable_value(&mut self.note_type, s.to_string(), s); } });
+                ui.horizontal(|ui| { if ui.button("Copy Notes").clicked() { self.copy_selected_note(); } if ui.button("Paste Notes").clicked() { self.paste_selected_note(); } });
+                if let Some(i) = self.selected_note { ui.label(format!("Selected note: {}", format_count_with_commas(&(i + 1).to_string()))); } else { ui.label("No note selected."); }
+                ui.label("E: make / extend long note; P: extend by one grid row.");
+            }
+            "Spamming" => {
+                ui.label("Spam Density (note count per grid row; very large counts use compact storage):");
+                ui.horizontal(|ui| {
+                    ui.label("Density");
+                    let density_response = ui.add(egui::TextEdit::singleline(&mut self.spam_density_text).desired_width(220.0).font(egui::TextStyle::Monospace));
+                    // Reformat after editing ends so the text cursor does not jump
+                    // after every typed digit. Commas are accepted by the parser.
+                    if density_response.lost_focus() {
+                        if let Ok(normalized) = normalize_count_input(&self.spam_density_text) {
+                            // Keep ordinary inputs easy to read. Avoid expanding astronomical
+                            // values into enormous editable strings that would slow the UI.
+                            if normalized.len() <= 120 {
+                                self.spam_density_text = format_count_with_commas(&normalized);
+                            }
+                        }
+                    }
+                    if let Ok(normalized) = normalize_count_input(&self.spam_density_text) {
+                        ui.label(RichText::new(format!("→ {}", format_count_for_display(&normalized))).monospace().weak());
+                    }
+                });
+                ui.small("No 1,000,000-note action cap. Small requests create individually editable notes; very large finite counts are represented by compact patterns to avoid exhausting memory. Save as JSON to preserve compact patterns in Rust Editor.");
+                ui.label("Spam Strength (grid rows to fill):"); ui.add(egui::DragValue::new(&mut self.spam_strength).speed(0.25).range(0.03125..=4096.0));
+                ui.label("Lane range for spam:");
+                ui.horizontal(|ui| { ui.label("From"); ui.add(egui::DragValue::new(&mut self.spam_lane_from).range(0..=self.song.mania.saturating_sub(1))); ui.label("To"); ui.add(egui::DragValue::new(&mut self.spam_lane_to).range(0..=self.song.mania.saturating_sub(1))); });
+                if ui.button("Spam Notes Across Grids").clicked() { let density = self.spam_density_text.clone(); self.spam_generate(self.spam_lane_from, self.spam_lane_to, &density, self.spam_strength, 0, false); }
+                ui.checkbox(&mut self.ez_spam, "Enable EZ Spam Mode");
+                if ui.button("Stretch Notes (×2 sustain)").clicked() { self.record_undo(); for n in &mut self.song.notes[self.current_section].notes { n.sustain_ms *= 2.0; } self.set_status("Doubled sustain lengths in this section."); }
+                if ui.button("Shift Notes (+1 storage step)").clicked() { self.record_undo(); let delta = self.storage_step_ms(); for n in &mut self.song.notes[self.current_section].notes { n.time_ms += delta; } self.set_status("Shifted notes one storage step later."); }
+                if ui.button("Duplicate Notes (+1 section half)").clicked() { self.record_undo(); let originals = self.song.notes[self.current_section].notes.clone(); let shift = self.section_duration_ms(self.current_section) / 2.0; self.song.notes[self.current_section].notes.extend(originals.into_iter().map(|mut n| { n.time_ms += shift; n })); self.set_status("Duplicated notes into the second half of this section."); }
+                ui.label("EZ Spam uses the clicked lane and fills the selected number of visual rows.");
+            }
+            "Optimiser" => {
+                ui.label("Note Rendering Transparency (Optimisation):"); ui.add(egui::Slider::new(&mut self.note_opacity, 0.0..=1.0).show_value(true));
+                ui.checkbox(&mut self.low_latency_grid, "Low-Latency Grid Rendering Mode");
+            }
+            "Section" => {
+                let mut must_hit = self.song.notes[self.current_section].must_hit_section;
+                if ui.checkbox(&mut must_hit, "Must Hit Section (BF Camera Focus)").changed() { self.record_undo(); self.song.notes[self.current_section].must_hit_section = must_hit; }
+                if ui.button("Clear Section").clicked() { self.record_undo(); self.song.notes[self.current_section].notes.clear(); self.song.compressed_patterns.retain(|p| p.section_index != self.current_section); self.selected_note = None; self.set_status("Cleared current section, including compressed patterns."); }
+                if ui.button("Clear Opponent Side (first half)").clicked() {
+                    self.record_undo();
+                    let half = self.song.mania / 2;
+                    self.song.notes[self.current_section].notes.retain(|n| n.lane >= half);
+                    let mut kept = Vec::new();
+                    for pattern in self.song.compressed_patterns.drain(..) {
+                        if pattern.section_index != self.current_section { kept.push(pattern); continue; }
+                        if pattern.lane_to >= half {
+                            let mut p = pattern; p.lane_from = p.lane_from.max(half); kept.push(p);
+                        }
+                    }
+                    self.song.compressed_patterns = kept; self.selected_note = None;
+                }
+                if ui.button("Clear Player Side (second half)").clicked() {
+                    self.record_undo();
+                    let half = self.song.mania / 2;
+                    self.song.notes[self.current_section].notes.retain(|n| n.lane < half);
+                    let mut kept = Vec::new();
+                    for pattern in self.song.compressed_patterns.drain(..) {
+                        if pattern.section_index != self.current_section { kept.push(pattern); continue; }
+                        if pattern.lane_from < half {
+                            let mut p = pattern; p.lane_to = p.lane_to.min(half - 1); kept.push(p);
+                        }
+                    }
+                    self.song.compressed_patterns = kept; self.selected_note = None;
+                }
+                if ui.button("Remove Notes From Chart…").clicked() { self.show_remove_dialog = true; }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl/Cmd+Z)")).clicked() { self.undo(); }
+                    if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl/Cmd+Y)")).clicked() { self.redo(); }
+                });
+                if ui.button("Swap Section Sides (R)").clicked() { self.swap_sides(); }
+                ui.separator();
+                if ui.button("Copy Notes Section").clicked() { self.copy_current_section(); }
+                if ui.button("Copy All Notes").clicked() { self.copy_all_notes(); }
+                if ui.button("Paste All Notes").clicked() { self.paste_all_notes(); }
+                if ui.button("Paste Notes Section Here").clicked() { self.paste_section_here(); }
+                if ui.button("Paste Next Notes Section").clicked() { self.paste_next_section(); }
+                ui.separator();
+                ui.label(format!("Current section: {}", self.current_section));
+                ui.label(format!("Section length: {} steps", self.song.notes[self.current_section].length_in_steps));
+                ui.horizontal(|ui| { if ui.button("− 1 step").clicked() { self.record_undo(); self.song.notes[self.current_section].length_in_steps = self.song.notes[self.current_section].length_in_steps.saturating_sub(1).max(1); } if ui.button("+ 1 step").clicked() { self.record_undo(); self.song.notes[self.current_section].length_in_steps += 1; } });
+            }
+            "Song" => {
+                egui::Grid::new("song-grid").num_columns(2).spacing([8.0, 7.0]).show(ui, |ui| {
+                    ui.label("Song:"); ui.text_edit_singleline(&mut self.song.song); ui.end_row();
+                    ui.label("BPM:");
+                let mut edited_bpm = self.song.bpm;
+                if ui.add(egui::DragValue::new(&mut edited_bpm).range(1.0..=999999.0).speed(1.0)).changed() {
+                    let old_bpm = self.song.bpm;
+                    self.record_undo();
+                    self.song.bpm = edited_bpm.max(1.0);
+                    self.rescale_for_bpm_change(old_bpm, self.song.bpm);
+                    }
+                    ui.end_row();
+                    ui.label("Mania (keys per side):"); let mut keys = (self.song.mania / 2).clamp(1, 32); if ui.add(egui::DragValue::new(&mut keys).range(1..=32)).changed() { self.set_mania_keys_per_side(keys); } ui.end_row();
+                    ui.label("Speed:"); ui.add(egui::DragValue::new(&mut self.song.speed).range(0.1..=1_000_000.0).speed(0.1)); ui.end_row();
+                    ui.label("Boyfriend:"); ui.text_edit_singleline(&mut self.song.player1); ui.end_row();
+                    ui.label("Daddy Dearest:"); ui.text_edit_singleline(&mut self.song.player2); ui.end_row();
+                    ui.label("Girlfriend:"); ui.text_edit_singleline(&mut self.song.gf_version); ui.end_row();
+                    ui.label("Voices:"); ui.checkbox(&mut self.song.needs_voices, "Has voices"); ui.end_row();
+                });
+                ui.separator();
+                egui::CollapsingHeader::new("Stage Settings")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                ui.label("Stage selection and character placement for this song.");
+                egui::Grid::new("song-stage-grid").num_columns(2).spacing([8.0, 7.0]).show(ui, |ui| {
+                    ui.label("Stage preset:");
+                    egui::ComboBox::from_id_salt("song-stage-preset-picker")
+                        .selected_text(if self.song.stage.name.is_empty() { "Custom" } else { self.song.stage.name.as_str() })
+                        .show_ui(ui, |ui| {
+                            for preset in ["stage", "spooky", "philly", "limo", "mall", "mallEvil", "school", "schoolEvil", "tank"] {
+                                ui.selectable_value(&mut self.song.stage.name, preset.to_string(), preset);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Stage ID:"); ui.text_edit_singleline(&mut self.song.stage.name); ui.end_row();
+                    ui.label("Asset directory:");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.song.stage.directory);
+                        if ui.button("Browse…").clicked() {
+                            if let Some(folder) = FileDialog::new().set_title("Choose Stage Asset Directory").pick_folder() {
+                                self.song.stage.directory = folder.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Default zoom:"); ui.add(egui::DragValue::new(&mut self.song.stage.default_zoom).range(0.05..=10.0).speed(0.01)); ui.end_row();
+                    ui.label("Camera speed:"); ui.add(egui::DragValue::new(&mut self.song.stage.camera_speed).range(0.01..=10.0).speed(0.01)); ui.end_row();
+                    ui.label("Stage type:"); ui.checkbox(&mut self.song.stage.is_pixel_stage, "Pixel stage"); ui.end_row();
+                });
+                ui.label("Character Start Positions:");
+                egui::Grid::new("song-stage-positions-grid").num_columns(3).spacing([8.0, 7.0]).show(ui, |ui| {
+                    ui.label("Character"); ui.label("X"); ui.label("Y"); ui.end_row();
+                    ui.label("Girlfriend");
+                    ui.add(egui::DragValue::new(&mut self.song.stage.gf_x).speed(1.0).range(-100000.0..=100000.0));
+                    ui.add(egui::DragValue::new(&mut self.song.stage.gf_y).speed(1.0).range(-100000.0..=100000.0)); ui.end_row();
+                    ui.label("Opponent / Dad");
+                    ui.add(egui::DragValue::new(&mut self.song.stage.dad_x).speed(1.0).range(-100000.0..=100000.0));
+                    ui.add(egui::DragValue::new(&mut self.song.stage.dad_y).speed(1.0).range(-100000.0..=100000.0)); ui.end_row();
+                    ui.label("Player / BF");
+                    ui.add(egui::DragValue::new(&mut self.song.stage.bf_x).speed(1.0).range(-100000.0..=100000.0));
+                    ui.add(egui::DragValue::new(&mut self.song.stage.bf_y).speed(1.0).range(-100000.0..=100000.0)); ui.end_row();
+                });
+                if ui.button("Reset Stage Settings").clicked() {
+                    self.song.stage = StageData::default();
+                    self.set_status("Stage settings reset to defaults.");
+                }
+                ui.small("Stage settings are saved with the chart in Rust Editor formats.");
+                    });
+                ui.separator();
+                if ui.button("Import Audio Track").clicked() { if let Some(path) = FileDialog::new().set_title("Select Song Audio").add_filter("Audio", &["wav", "mp3", "ogg", "flac"]).pick_file() { self.load_audio(&path); } }
+                ui.label(if self.song.audio_file_path.is_empty() { "No audio loaded".into() } else { format!("Loaded: {}", Path::new(&self.song.audio_file_path).file_name().unwrap_or_default().to_string_lossy()) });
+                if !self.audio_error.is_empty() { ui.colored_label(Color32::LIGHT_RED, &self.audio_error); }
+                if ui.button("Export Chart (ADRC / ADRCBIN / ADRCX / JSON / BIN)").clicked() { self.save_chart_dialog(); }
+                if ui.button("Export Compressed Binary (.bin.zst)").clicked() { self.save_compressed_binary_dialog(); }
+                if ui.button("Load Chart (JSON / BIN / BIN.ZST)").clicked() { self.load_chart_dialog(); }
+                if ui.button("Minify JSON").clicked() { self.minify_json_dialog(); }
+                ui.label("ADRC is a ZIP archive; ADRCBIN1 and ADRCX are custom containers. Stage settings are retained in JSON, BIN.ZST, ADRC, ADRCBIN, and ADRCX; legacy BIN cannot store custom stage data.");
+                if !self.song.compressed_patterns.is_empty() {
+                    ui.colored_label(Color32::from_rgb(126, 190, 255), "High-density patterns are preserved in Rust Editor JSON and BIN.ZST metadata; standard FNF engines do not expand them automatically.");
+                }
+            }
+            _ => {
+                ui.heading("Keyboard Controls");
+                ui.label("SPACE — Start / pause playback"); ui.label("P — Extend selected note by one visual grid interval"); ui.label("E — Make selected note long / extend it");
+                ui.label("Ctrl/Cmd+Z — Undo; Ctrl/Cmd+Y or Cmd+Shift+Z — Redo");
+                ui.label("Z / X — Grid zoom out / in"); ui.label("N / M — Camera zoom in / out"); ui.label("J / K / I / L — Camera left / down / up / right");
+                ui.label("W / S — Move playback by one storage step"); ui.label("A / D — Previous / next section"); ui.label("R — Swap section sides");
+                ui.label("Left click — Place/select note; right click — Delete note; mouse wheel — Scroll grid.");
+                ui.separator(); ui.label("Rust Editor");
+            }
+        }
+    }
+}
+
+impl eframe::App for ChartEditor {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_update).as_secs_f64();
+        self.last_update = now;
+        if self.is_playing {
+            self.position_steps += dt * (self.safe_bpm() / 15.0) * self.playback_rate;
+            self.jump_to_playhead_section();
+            if let Some(sink) = &self.audio_sink { if sink.empty() { self.is_playing = false; } }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        self.handle_shortcuts(ctx);
+
+        // The reference uses a ~150px bottom JTextArea and a 42/58 split pane.
+        egui::TopBottomPanel::bottom("status-bar")
+            .resizable(true)
+            .default_height(150.0)
+            .min_height(145.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(39, 42, 46)).inner_margin(egui::Margin::same(5)))
+            .show(ctx, |ui| {
+                // These lane statistics scan every materialized note, so do not run
+                // that O(note-count) work on every frame while notes are intentionally
+                // invisible. Length/total count remain cheap to read and useful here.
+                let status_text = if ((self.note_opacity * 255.0).clamp(0.0, 255.0) as u8) == 0 {
+                    format!(
+                        "E - Make Selected Note Long; press again to extend by 1 grid\nCtrl/Cmd+Z - Undo     Ctrl/Cmd+Y or Cmd+Shift+Z - Redo\nZ/X - Zoom Grid Out / In\nW/S - Move 1 Step     A/D - Prev/Next Section\nMouse Wheel - Scroll Through Grid\nLeft Click - Place Note     Right Click - Delete Note\n\nNote rendering: OFF (alpha is 0)\nTotal Notes: {}\nLane counts: skipped while notes are invisible",
+                        self.total_notes()
+                    )
+                } else {
+                    let lane_half = self.song.mania / 2;
+                    let mut opponent = 0usize;
+                    let mut player = 0usize;
+                    for sec in &self.song.notes {
+                        for n in &sec.notes {
+                            if n.lane < lane_half { opponent += 1; } else { player += 1; }
+                        }
+                    }
+                    let rendered = self.song.notes[self.current_section].notes.iter().filter(|n| n.lane < self.song.mania).count();
+                    format!(
+                        "E - Make Selected Note Long; press again to extend by 1 grid\nCtrl/Cmd+Z - Undo     Ctrl/Cmd+Y or Cmd+Shift+Z - Redo\nZ/X - Zoom Grid Out / In\nW/S - Move 1 Step     A/D - Prev/Next Section\nMouse Wheel - Scroll Through Grid\nLeft Click - Place Note     Right Click - Delete Note\n\nOpponent: {}\nPlayer: {}\nTotal Notes: {}\nRendered Notes: {}",
+                        format_count_with_commas(&opponent.to_string()), format_count_with_commas(&player.to_string()), self.total_notes(), format_count_with_commas(&rendered.to_string())
+                    )
+                };
+                ui.label(RichText::new(status_text).monospace().size(12.0).color(Color32::WHITE));
+            });
+
+        let screen_width = ctx.screen_rect().width();
+        let control_width = (screen_width * 0.58).clamp(410.0, 1200.0);
+        egui::SidePanel::right("control-panel")
+            .resizable(true)
+            .default_width(control_width)
+            .min_width(360.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 48, 52)).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                self.right_panel(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 48, 52)).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                self.draw_grid(ui);
+            });
+
+        if self.show_remove_dialog {
+            egui::Window::new("Remove Notes From Chart").collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::ComboBox::from_label("Removal range").selected_text(match self.remove_mode {
+                    0 => "Remove all chart notes",
+                    1 => "Remove notes before time",
+                    2 => "Remove lane range in all sections",
+                    _ => "Remove a specific number of notes",
+                }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.remove_mode, 0, "Remove all chart notes");
+                    ui.selectable_value(&mut self.remove_mode, 1, "Remove notes before time");
+                    ui.selectable_value(&mut self.remove_mode, 2, "Remove lane range in all sections");
+                    ui.selectable_value(&mut self.remove_mode, 3, "Remove a specific number of notes");
+                });
+                if self.remove_mode == 1 { ui.add(egui::DragValue::new(&mut self.remove_before_ms).prefix("Milliseconds: ").range(0.0..=1_000_000_000.0)); }
+                if self.remove_mode == 2 { ui.horizontal(|ui| { ui.label("Lane from"); ui.add(egui::DragValue::new(&mut self.remove_lane_from).range(0..=self.song.mania.saturating_sub(1))); ui.label("to"); ui.add(egui::DragValue::new(&mut self.remove_lane_to).range(0..=self.song.mania.saturating_sub(1))); }); }
+                if self.remove_mode == 3 {
+                    ui.horizontal(|ui| {
+                        ui.label("Number of notes:");
+                        ui.add(egui::TextEdit::singleline(&mut self.remove_note_count_input).desired_width(180.0).hint_text("e.g. 1000000000"));
+                    });
+                    ui.label("Removes materialized notes from the end first, then trims high-density patterns without expanding them.");
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Remove").clicked() {
+                        if self.remove_mode == 3 {
+                            let requested = self.remove_note_count_input.clone();
+                            match normalize_count_input(&requested) {
+                                Ok(normalized) => {
+                                    self.record_undo();
+                                    match self.remove_exact_note_count(&normalized) {
+                                        Ok(removed) => {
+                                            self.selected_note = None;
+                                            self.show_remove_dialog = false;
+                                            self.set_status(format!("Removed {} notes.", format_count_for_display(&removed)));
+                                        }
+                                        Err(error) => self.set_status(error),
+                                    }
+                                }
+                                Err(_) => self.set_status("Enter a valid positive number of notes to remove."),
+                            }
                         } else {
-                            more_accurate_is_opponent(n, plan.dual)
-                        })
-                    })
-                    .count();
-                let p2_count = (section_end - section_start).saturating_sub(p1_count);
-                last_must_hit = p1_count >= p2_count;
-                last_must_hit
-            }
-        } else if matches!(plan.style, Style::Midi2PsychMapping | Style::Midi2PsychExact)
-            && plan.dual
-        {
-            if section_start == section_end {
-                last_must_hit
-            } else {
-                let p1_count = notes[section_start..section_end].iter().filter(|n| !n.player_two).count();
-                let p2_count = section_end - section_start - p1_count;
-                last_must_hit = p1_count >= p2_count;
-                last_must_hit
-            }
-        } else {
-            !plan.dual
-        };
-        writer.write_all(b"{\"sectionNotes\":[")?;
-        let mut first_in_section = true;
-        for note in &notes[section_start..section_end] {
-            if !first_in_section { writer.write_all(b",")?; }
-            first_in_section = false;
-            let lane_id = output_lane(note, plan, pitch_map, min_pitch, max_pitch, must_hit_section);
-            let duration = if plan.sustain { (note.end_ms - note.ms).max(0.0) } else { 0.0 };
-            // Compact triples and a buffered writer avoid allocating a String per note
-            // or constructing a multi-gigabyte JSON String before it can be saved.
-            write!(writer, "[{},{},{}]", note.ms, lane_id, duration)?;
+                            self.record_undo();
+                            let bpm_step = self.storage_step_ms(); let mut removed = 0usize;
+                        let mut global_start = 0.0;
+                        for sec in &mut self.song.notes {
+                            sec.notes.retain(|n| {
+                                let global_t = global_start + n.time_ms;
+                                let keep = match self.remove_mode { 0 => false, 1 => global_t >= self.remove_before_ms, _ => !(n.lane >= self.remove_lane_from.min(self.remove_lane_to) && n.lane <= self.remove_lane_from.max(self.remove_lane_to)) };
+                                if !keep { removed += 1; } keep
+                            });
+                            global_start += sec.length_in_steps as f64 * bpm_step;
+                        }
+                        if self.remove_mode == 0 {
+                            self.song.compressed_patterns.clear();
+                        } else if self.remove_mode == 1 {
+                            let threshold = self.remove_before_ms;
+                            let section_starts: Vec<f64> = self.song.notes.iter().scan(0.0, |start, section| {
+                                let this_start = *start;
+                                *start += section.length_in_steps as f64 * bpm_step;
+                                Some(this_start)
+                            }).collect();
+                            self.song.compressed_patterns.retain(|p| {
+                                let section_start = section_starts.get(p.section_index).copied().unwrap_or(0.0);
+                                let start = section_start + p.start_ms;
+                                let end = start + (p.end_ms() - p.start_ms);
+                                end >= threshold
+                            });
+                        } else {
+                            let from = self.remove_lane_from.min(self.remove_lane_to);
+                            let to = self.remove_lane_from.max(self.remove_lane_to);
+                            let mut kept = Vec::with_capacity(self.song.compressed_patterns.len());
+                            for pattern in self.song.compressed_patterns.drain(..) {
+                                if pattern.lane_to < from || pattern.lane_from > to {
+                                    kept.push(pattern);
+                                    continue;
+                                }
+                                if pattern.lane_from < from {
+                                    let mut left = pattern.clone();
+                                    left.lane_to = from - 1;
+                                    kept.push(left);
+                                }
+                                if pattern.lane_to > to {
+                                    let mut right = pattern;
+                                    right.lane_from = to + 1;
+                                    kept.push(right);
+                                }
+                            }
+                            self.song.compressed_patterns = kept;
+                        }
+                            self.selected_note = None; self.show_remove_dialog = false; self.set_status(format!("Removed {} notes.", format_count_with_commas(&removed.to_string())));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() { self.show_remove_dialog = false; }
+                });
+            });
         }
-        write!(
-            writer,
-            "],\"lengthInSteps\":16,\"mustHitSection\":{},\"gfSection\":false,\"altAnim\":false,\"typeOfSection\":0,\"changeBPM\":false,\"bpm\":{},\"sectionBeats\":4,\"crossFade\":false}}",
-            must_hit_section, plan.bpm
-        )?;
+    }
+}
+
+/// Normalize a count entered as an integer, scientific notation (1e308), or
+/// power notation (for example, 10^308 / 10³⁰⁸). The result is an exact decimal integer.
+fn normalize_count_input(input: &str) -> Result<String, String> {
+    let compact: String = input.chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_')
+        .collect();
+    let alias = match compact.as_str() {
+        "10³⁰⁸" | "10^308" | "1×10³⁰⁸" | "1x10^308" => "1e308".to_string(),
+        _ => compact.clone(),
+    };
+    if alias.is_empty() { return Err("Enter a positive whole-number density count, such as 2048.".into()); }
+
+    // Treat 10^N as a convenient exact power-of-ten expression.
+    if let Some((base, exponent)) = alias.split_once('^') {
+        if base != "10" { return Err("Power notation must look like 10^308.".into()); }
+        let exponent: usize = exponent.parse().map_err(|_| "Invalid power exponent.".to_string())?;
+        if exponent > MAX_DENSITY_DECIMAL_EXPONENT { return Err(format!("Density input is limited to 10^{MAX_DENSITY_DECIMAL_EXPONENT} to protect memory; chart actions are not capped at one million notes.")); }
+        return Ok(format!("1{}", "0".repeat(exponent)));
     }
 
-    write!(writer, "],\"bpm\":{},\"needsVoices\":{},\"speed\":{},\"player1\":", plan.bpm, plan.needs_voices, plan.speed)?;
-    serde_json::to_writer(&mut *writer, &plan.player).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    writer.write_all(b",\"player2\":")?;
-    serde_json::to_writer(&mut *writer, &plan.opponent).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    writer.write_all(b",\"gfVersion\":\"gf\",\"stage\":")?;
-    serde_json::to_writer(&mut *writer, &plan.stage).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    writer.write_all(b",\"validScore\":true,\"events\":[],\"splashSkin\":\"noteSplashes\",\"arrowSkin\":\"\",\"specialAudioName\":\"\"}}")
-}
-
-struct LimitWriter<W> {
-    inner: W,
-    limit: u64,
-    written: u64,
-    exceeded: bool,
-}
-impl<W: Write> Write for LimitWriter<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if buffer.is_empty() { return Ok(0); }
-        let remaining = self.limit.saturating_sub(self.written);
-        if remaining == 0 {
-            self.exceeded = true;
-            return Err(io::Error::new(io::ErrorKind::Other, "JSON_LIMIT_REACHED"));
+    let (mantissa, exponent) = if let Some(pos) = alias.find(|c| c == 'e' || c == 'E') {
+        let exp: i32 = alias[pos + 1..].parse().map_err(|_| "Invalid scientific-notation exponent.".to_string())?;
+        if exp < -(MAX_DENSITY_DECIMAL_EXPONENT as i32) || exp > MAX_DENSITY_DECIMAL_EXPONENT as i32 {
+            return Err(format!("Scientific-notation exponent is outside the accepted ±{} range.", MAX_DENSITY_DECIMAL_EXPONENT));
         }
-        let allowed = buffer.len().min(remaining.min(usize::MAX as u64) as usize);
-        let count = self.inner.write(&buffer[..allowed])?;
-        self.written = self.written.saturating_add(count as u64);
-        Ok(count)
+        (&alias[..pos], exp)
+    } else { (alias.as_str(), 0) };
+
+    if mantissa.starts_with('-') { return Err("Density must be a positive integer.".into()); }
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let mut seen_dot = false;
+    let mut digits = String::new();
+    let mut digits_before_dot = 0_i32;
+    for ch in mantissa.chars() {
+        match ch {
+            '0'..='9' => { digits.push(ch); if !seen_dot { digits_before_dot += 1; } }
+            '.' if !seen_dot => seen_dot = true,
+            _ => return Err("Use a positive integer density count. The spam tool creates actual note records and rejects operations that exceed its limit.".into()),
+        }
     }
-    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+    if digits.is_empty() { return Err("Density must be a positive integer.".into()); }
+    let decimal_position = digits_before_dot + exponent;
+    if decimal_position <= 0 { return Err("Density must be at least 1.".into()); }
+    let decimal_position = decimal_position as usize;
+    if decimal_position < digits.len() {
+        if digits.as_bytes()[decimal_position..].iter().any(|b| *b != b'0') {
+            return Err("Density must resolve to a whole number.".into());
+        }
+        digits.truncate(decimal_position);
+    } else if decimal_position > digits.len() {
+        let zero_count = decimal_position - digits.len();
+        if digits.len() + zero_count > MAX_DENSITY_DECIMAL_EXPONENT + 1 {
+            return Err(format!("Density input is limited to 10^{MAX_DENSITY_DECIMAL_EXPONENT} to protect memory; chart actions are not capped at one million notes."));
+        }
+        digits.push_str(&"0".repeat(zero_count));
+    }
+    let normalized = digits.trim_start_matches('0').to_string();
+    if normalized.is_empty() || normalized == "0" { return Err("Density must be at least 1.".into()); }
+    // The largest accepted input is exactly 10^MAX_DENSITY_DECIMAL_EXPONENT.
+    // Avoid building another 100k-character boundary string for every normal parse.
+    if normalized.len() > MAX_DENSITY_DECIMAL_EXPONENT + 1
+        || (normalized.len() == MAX_DENSITY_DECIMAL_EXPONENT + 1
+            && (normalized.as_bytes()[0] != b'1'
+                || normalized.as_bytes()[1..].iter().any(|byte| *byte != b'0'))) {
+        return Err(format!("Density input is limited to 10^{MAX_DENSITY_DECIMAL_EXPONENT} to protect memory; chart actions are not capped at one million notes."));
+    }
+    Ok(normalized)
 }
 
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-fn unique_temp_path(parent: &Path, purpose: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(".midi-to-psych-{purpose}-{}-{nanos}-{sequence}.tmp", std::process::id()))
+fn normalize_positive_decimal_integer(input: &str) -> Option<String> {
+    // This value is generated by Rust Editor and may be slightly larger than the
+    // supported density input (for example, density × strength). Bound text length
+    // so malformed project files cannot force unbounded allocations while parsing.
+    if input.is_empty() || input.len() > MAX_DENSITY_DECIMAL_EXPONENT + 100 || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = input.trim_start_matches('0');
+    if normalized.is_empty() { None } else { Some(normalized.to_string()) }
 }
 
-fn write_chart_file(
-    path: &Path,
-    plan: &PendingExport,
-    notes: &[Note],
-    pitch_map: &[i32; 128],
-    min_pitch: u8,
-    max_pitch: u8,
-    compact_sections: bool,
-    byte_limit: u64,
-    output_song_id: &str,
-) -> Result<u64, String> {
-    use std::fs::OpenOptions;
-    let file = OpenOptions::new().write(true).create_new(true).open(path)
-        .map_err(|e| format!("Couldn't create temporary JSON file: {e}"))?;
-    let mut writer = BufWriter::with_capacity(1024 * 1024, LimitWriter {
-        inner: file, limit: byte_limit, written: 0, exceeded: false,
-    });
-    let write_result = write_chart_json(&mut writer, plan, notes, pitch_map, min_pitch, max_pitch, compact_sections, output_song_id);
-    let flush_result = writer.flush();
-    let limit_hit = writer.get_ref().exceeded;
-    drop(writer);
-    if limit_hit {
-        let _ = fs::remove_file(path);
-        return Err(format!("SPLIT_REQUIRED:{}", byte_limit.saturating_add(1)));
+/// Approximate a ratio of two large decimal integers without parsing the full
+/// values into f64 (which would overflow for counts such as 10^10000). This is
+/// used only for drawing a symbolic pattern; its exact count stays in decimal text.
+fn decimal_ratio_to_f64(numerator: &str, denominator: &str) -> f64 {
+    if numerator == "0" || denominator == "0" { return 0.0; }
+    const SIGNIFICANT_DIGITS: usize = 16;
+    let n_take = numerator.len().min(SIGNIFICANT_DIGITS);
+    let d_take = denominator.len().min(SIGNIFICANT_DIGITS);
+    let n_head = numerator[..n_take].parse::<f64>().unwrap_or(0.0);
+    let d_head = denominator[..d_take].parse::<f64>().unwrap_or(1.0);
+    let n_mantissa = n_head / 10_f64.powi(n_take.saturating_sub(1) as i32);
+    let d_mantissa = d_head / 10_f64.powi(d_take.saturating_sub(1) as i32);
+    let exponent = numerator.len() as i32 - denominator.len() as i32;
+    (n_mantissa / d_mantissa) * 10_f64.powi(exponent)
+}
+
+fn decimal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => a.cmp(b),
+        ordering => ordering,
     }
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(path);
-        return Err(format!("Could not serialize chart JSON: {e}"));
+}
+
+/// Subtract two normalized non-negative decimal integer strings. Requires a >= b.
+fn decimal_subtract(a: &str, b: &str) -> String {
+    debug_assert!(decimal_cmp(a, b).is_ge());
+    let aa = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = aa.len();
+    let mut j = bb.len();
+    let mut borrow = 0_i16;
+    let mut out = Vec::with_capacity(aa.len());
+    while i > 0 {
+        i -= 1;
+        let mut digit = (aa[i] - b'0') as i16 - borrow;
+        let other = if j > 0 { j -= 1; (bb[j] - b'0') as i16 } else { 0 };
+        digit -= other;
+        if digit < 0 { digit += 10; borrow = 1; } else { borrow = 0; }
+        out.push((b'0' + digit as u8) as char);
     }
-    if let Err(e) = flush_result {
-        let _ = fs::remove_file(path);
-        return Err(format!("Could not finish chart JSON: {e}"));
+    while out.len() > 1 && out.last() == Some(&'0') { out.pop(); }
+    let result: String = out.into_iter().rev().collect();
+    if result.is_empty() { "0".into() } else { result }
+}
+
+fn decimal_add(a: &str, b: &str) -> String {
+    let ab = a.as_bytes(); let bb = b.as_bytes();
+    let mut i = ab.len(); let mut j = bb.len(); let mut carry = 0_u16;
+    let mut out = Vec::with_capacity(ab.len().max(bb.len()) + 1);
+    while i > 0 || j > 0 || carry > 0 {
+        let da = if i > 0 { i -= 1; (ab[i] - b'0') as u16 } else { 0 };
+        let db = if j > 0 { j -= 1; (bb[j] - b'0') as u16 } else { 0 };
+        let sum = da + db + carry;
+        out.push((b'0' + (sum % 10) as u8) as char);
+        carry = sum / 10;
     }
-    fs::metadata(path).map(|m| m.len()).map_err(|e| {
-        let _ = fs::remove_file(path);
-        format!("Could not inspect chart JSON size: {e}")
+    out.into_iter().rev().collect()
+}
+
+fn decimal_mul_small(number: &str, multiplier: u64) -> String {
+    if multiplier == 0 || number == "0" { return "0".into(); }
+    let mut carry = 0_u128;
+    let mut out = Vec::with_capacity(number.len() + 8);
+    for byte in number.bytes().rev() {
+        let value = (byte - b'0') as u128 * multiplier as u128 + carry;
+        out.push((b'0' + (value % 10) as u8) as char);
+        carry = value / 10;
+    }
+    while carry > 0 { out.push((b'0' + (carry % 10) as u8) as char); carry /= 10; }
+    out.into_iter().rev().collect()
+}
+
+fn decimal_ceil_mul_f64(number: &str, factor: f64) -> String {
+    if number == "0" || factor <= 0.0 || !factor.is_finite() { return "0".into(); }
+    // Spam strength is a UI decimal. Convert it to a fixed 12-decimal rational so
+    // huge densities are multiplied without first overflowing or rounding to f64.
+    let mut factor_text = format!("{factor:.12}");
+    while factor_text.contains('.') && factor_text.ends_with('0') { factor_text.pop(); }
+    if factor_text.ends_with('.') { factor_text.pop(); }
+    let (whole, fraction) = factor_text.split_once('.').unwrap_or((&factor_text, ""));
+    let numerator_text = format!("{whole}{fraction}");
+    let numerator = numerator_text.parse::<u64>().unwrap_or(0);
+    if numerator == 0 { return "0".into(); }
+    let product = decimal_mul_small(number, numerator);
+    let scale = fraction.len();
+    if scale == 0 { return product; }
+    if product.len() <= scale {
+        let padded = format!("{:0>width$}", product, width = scale + 1);
+        let split = padded.len() - scale;
+        let whole = &padded[..split];
+        let remainder = &padded[split..];
+        if remainder.bytes().any(|b| b != b'0') { decimal_add(whole, "1") } else { whole.to_string() }
+    } else {
+        let split = product.len() - scale;
+        let whole = &product[..split];
+        let remainder = &product[split..];
+        if remainder.bytes().any(|b| b != b'0') { decimal_add(whole, "1") } else { whole.to_string() }
+    }
+}
+
+fn format_count_with_commas(number: &str) -> String {
+    // Counts are stored as exact decimal strings, so group them without parsing
+    // into usize/u128 (which would overflow for extremely large chart densities).
+    if number.len() <= 3 { return number.to_string(); }
+    let first_group_len = match number.len() % 3 { 0 => 3, n => n };
+    let mut formatted = String::with_capacity(number.len() + (number.len() - 1) / 3);
+    formatted.push_str(&number[..first_group_len]);
+    for group in number.as_bytes()[first_group_len..].chunks(3) {
+        formatted.push(',');
+        // Count strings are normalized to ASCII digits before reaching this helper.
+        formatted.push_str(std::str::from_utf8(group).expect("count strings contain ASCII digits"));
+    }
+    formatted
+}
+
+fn format_count_for_display(number: &str) -> String {
+    // Full grouping is helpful for normal counts, but a 100,000-digit chart count
+    // would itself make the UI sluggish. Keep astronomical counts compact.
+    const MAX_FULL_DISPLAY_DIGITS: usize = 120;
+    if number.len() <= MAX_FULL_DISPLAY_DIGITS {
+        return format_count_with_commas(number);
+    }
+    let first = number.as_bytes()[0] as char;
+    let tail = number.as_bytes().iter().skip(1).take(3)
+        .map(|byte| *byte as char).collect::<String>()
+        .trim_end_matches('0').to_string();
+    let exponent = number.len() - 1;
+    if tail.is_empty() { format!("{first}e{exponent}") }
+    else { format!("{first}.{tail}e{exponent}") }
+}
+
+fn load_textures(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+    let sources: [(&str, &[u8]); 8] = [
+        ("bf", include_bytes!("../assets/icons/bf.png")),
+        ("dad", include_bytes!("../assets/icons/dad.png")),
+        ("grid-grey", include_bytes!("../assets/charteditor/GridGrey.png")),
+        ("grid-white", include_bytes!("../assets/charteditor/GridWhite.png")),
+        ("note-left", include_bytes!("../assets/notes/LeftComing.png")),
+        ("note-down", include_bytes!("../assets/notes/DownComing.png")),
+        ("note-up", include_bytes!("../assets/notes/UpComing.png")),
+        ("note-right", include_bytes!("../assets/notes/RightComing.png")),
+    ];
+    let mut out = Vec::new();
+    for (name, bytes) in sources {
+        if let Ok(image) = image::load_from_memory(bytes) {
+            let rgba = image.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            out.push(ctx.load_texture(name, color, egui::TextureOptions::LINEAR));
+        }
+    }
+    out
+}
+
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "chart".into());
+    let tmp = path.with_file_name(format!("{name}.saving"));
+    let result = (|| {
+        let mut file = File::create(&tmp).map_err(|e|e.to_string())?;
+        file.write_all(bytes).map_err(|e|e.to_string())?;
+        file.sync_all().map_err(|e|e.to_string())?;
+        fs::rename(&tmp, path).map_err(|e|e.to_string())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 { crc = (crc >> 1) ^ (0xedb88320u32 & (0u32.wrapping_sub(crc & 1))); }
+    }
+    !crc
+}
+
+/// Minimal standards-compliant ZIP writer using stored (uncompressed) entries.
+fn build_stored_zip(entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let offset = u32::try_from(out.len()).map_err(|_|"ADRC archive exceeds ZIP32 limits")?;
+        let size = u32::try_from(data.len()).map_err(|_|"ADRC entry exceeds ZIP32 limits")?;
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = u32::try_from(out.len()).map_err(|_|"ADRC directory exceeds ZIP32 limits")?;
+    let central_size = u32::try_from(central.len()).map_err(|_|"ADRC directory exceeds ZIP32 limits")?;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+fn zoom_label(v: f32) -> String {
+    if v == 0.25 { "1/0.25".into() } else if v == 0.5 { "1/0.50".into() } else if v == 0.75 { "1/0.75".into() } else if v.fract() == 0.0 { format!("1/{}", v as usize) } else { format!("1/{v}") }
+}
+fn safe_filename(s: &str) -> String { let cleaned = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect::<String>(); if cleaned.trim_matches('-').is_empty() { "chart".into() } else { cleaned } }
+fn round3(v: f64) -> f64 { (v * 1000.0).round() / 1000.0 }
+fn write_bin_string(out: &mut impl Write, s: &str) -> Result<(), String> { let b = s.as_bytes(); let len = i32::try_from(b.len()).map_err(|_| "String too long for BIN format".to_string())?; out.write_all(&len.to_be_bytes()).map_err(|e| e.to_string())?; out.write_all(b).map_err(|e| e.to_string()) }
+
+fn stage_to_json(stage: &StageData) -> Value {
+    json!({
+        "name": stage.name,
+        "directory": stage.directory,
+        "defaultZoom": stage.default_zoom,
+        "cameraSpeed": stage.camera_speed,
+        "isPixelStage": stage.is_pixel_stage,
+        "girlfriend": {"x": stage.gf_x, "y": stage.gf_y},
+        "opponent": {"x": stage.dad_x, "y": stage.dad_y},
+        "player": {"x": stage.bf_x, "y": stage.bf_y}
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum JsonCap { Mb250, Mb500, Gb1, Gb15, Gb2, Gb21 }
-impl JsonCap {
-    const ALL: [JsonCap; 6] = [JsonCap::Mb250, JsonCap::Mb500, JsonCap::Gb1, JsonCap::Gb15, JsonCap::Gb2, JsonCap::Gb21];
-    fn label(self) -> &'static str {
-        match self { Self::Mb250 => "250 MB", Self::Mb500 => "500 MB", Self::Gb1 => "1 GB", Self::Gb15 => "1.5 GB", Self::Gb2 => "2 GB", Self::Gb21 => "2.1 GB" }
+fn stage_from_json(value: &Value, mut stage: StageData) -> StageData {
+    if let Some(name) = value.get("name").and_then(Value::as_str) {
+        if !name.trim().is_empty() { stage.name = name.to_string(); }
     }
-    // Decimal byte units are used so the labels match the limits shown in the UI.
-    fn bytes(self) -> u64 {
-        match self { Self::Mb250 => 250_000_000, Self::Mb500 => 500_000_000, Self::Gb1 => 1_000_000_000, Self::Gb15 => 1_500_000_000, Self::Gb2 => 2_000_000_000, Self::Gb21 => 2_100_000_000 }
+    if let Some(directory) = value.get("directory").and_then(Value::as_str) {
+        stage.directory = directory.to_string();
     }
-}
-const MAX_JSON_BYTES: u64 = 2_100_000_000;
-
-struct PendingExport {
-    destination: PathBuf,
-    notes: Vec<Note>,
-    bpm: f64,
-    speed: f32,
-    song: String,
-    player: String,
-    opponent: String,
-    stage: String,
-    mapping: Mapping,
-    style: Style,
-    pitch_map: [i32; 128],
-    dual: bool,
-    sustain: bool,
-    needs_voices: bool,
-    inst_audio: PathBuf,
-    vocals_audio: Option<PathBuf>,
-    mod_name: String,
-    include_template: bool,
-    cap: JsonCap,
-    max_notes_per_part: usize,
-    estimated_bytes: u64,
-}
-fn estimate_json_bytes(notes: &[Note], bpm: f64) -> u64 {
-    // The compact streaming writer emits roughly 20–30 bytes per note depending on
-    // timestamp/duration widths. Keep the estimate lightweight without allocating
-    // per-note strings or an in-memory section map.
-    let section_ms = (60_000.0 / bpm.max(1.0)) * 4.0;
-    let section_count = notes.iter()
-        .map(|n| section_for(n.ms, section_ms) as u64)
-        .max().unwrap_or(0).saturating_add(1);
-    (notes.len() as u64).saturating_mul(28)
-        .saturating_add(section_count.saturating_mul(192))
-        .saturating_add(4096)
-}
-
-fn pretty_bytes(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 { format!("{:.2} GB", bytes as f64 / 1_000_000_000.0) }
-    else if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
-    else if bytes >= 1_000 { format!("{:.1} KB", bytes as f64 / 1_000.0) }
-    else { format!("{bytes} bytes") }
-}
-
-type MidiLoadMessage = (bool, PathBuf, Result<MidiInfo, String>);
-
-struct App {
-    mode: Mode, mapping: Mapping, style: Style, p1: Option<PathBuf>, p2: Option<PathBuf>,
-    song: String, output: Option<PathBuf>, player: String, opponent: String, stage: String,
-    speed_input: String, sustain: bool, status: String, error: bool, info1: Option<MidiInfo>, info2: Option<MidiInfo>,
-    inst_audio: Option<PathBuf>, vocals_audio: Option<PathBuf>, mod_name: String, include_template: bool,
-    json_cap: JsonCap, max_notes_per_split_input: String, pending_export: Option<PendingExport>, split_prompt: bool,
-    load_rx: Option<Receiver<MidiLoadMessage>>,
-}
-impl Default for App {
-    fn default()->Self { Self{mode:Mode::Single,mapping:Mapping::AccurateRanges,style:Style::Classic,p1:None,p2:None,
-        song:"My Song".into(),output:None,player:"bf".into(),opponent:"dad".into(),stage:"stage".into(),speed_input:"2.5".into(),
-        sustain:true,status:"Ready when you are. Load a MIDI and your instrumental audio.".into(),error:false,
-        info1:None,info2:None,inst_audio:None,vocals_audio:None,mod_name:"My-MIDI-Mod".into(),include_template:false,
-        json_cap:JsonCap::Gb21,max_notes_per_split_input:"100".into(),pending_export:None,split_prompt:false,load_rx:None} }
-}
-impl App {
-    fn start_midi_load(&mut self, first: bool, path: PathBuf) -> bool {
-        if self.load_rx.is_some() { return false; }
-        let display_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let thread_path = path.clone();
-        let (tx, rx) = mpsc::channel::<MidiLoadMessage>();
-        match std::thread::Builder::new().name("midi-file-loader".into()).spawn(move || {
-            let result = parse_midi(&thread_path);
-            let _ = tx.send((first, thread_path, result));
-        }) {
-            Ok(_) => {
-                self.load_rx = Some(rx);
-                self.status = format!("Loading and analyzing {display_name}. Large MIDI files are read progressively, so this may take a while.");
-                self.error = false;
-                true
-            }
-            Err(e) => {
-                self.status = format!("Couldn't start the MIDI loader thread: {e}");
-                self.error = true;
-                false
-            }
-        }
+    if let Some(zoom) = value.get("defaultZoom").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0) {
+        stage.default_zoom = zoom.clamp(0.05, 10.0);
     }
-
-    fn choose(&mut self, first:bool) {
-        if self.load_rx.is_some() { return; }
-        if let Some(path)=rfd::FileDialog::new().add_filter("MIDI files", &["mid", "midi"]).pick_file() {
-            self.start_midi_load(first, path);
-        }
+    if let Some(speed) = value.get("cameraSpeed").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0) {
+        stage.camera_speed = speed.clamp(0.01, 10.0);
     }
+    if let Some(pixel) = value.get("isPixelStage").and_then(Value::as_bool) {
+        stage.is_pixel_stage = pixel;
+    }
+    if let Some(position) = value.get("girlfriend") {
+        if let Some(number) = position.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.gf_x = number; }
+        if let Some(number) = position.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.gf_y = number; }
+    }
+    if let Some(position) = value.get("opponent") {
+        if let Some(number) = position.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.dad_x = number; }
+        if let Some(number) = position.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.dad_y = number; }
+    }
+    if let Some(position) = value.get("player") {
+        if let Some(number) = position.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.bf_x = number; }
+        if let Some(number) = position.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()) { stage.bf_y = number; }
+    }
+    stage
+}
 
-    fn poll_midi_load(&mut self, ctx: &egui::Context) {
-        let received = match self.load_rx.as_ref() {
-            Some(rx) => match rx.try_recv() {
-                Ok(message) => Some(Ok(message)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(())),
-            },
-            None => return,
-        };
-        match received {
-            None => ctx.request_repaint_after(Duration::from_millis(150)),
-            Some(Err(())) => {
-                self.load_rx = None;
-                self.status = "The MIDI loader stopped unexpectedly before returning a result.".into();
-                self.error = true;
-            }
-            Some(Ok((first, path, result))) => {
-                self.load_rx = None;
-                match result {
-                    Ok(info) => {
-                        if first { self.p1 = Some(path); self.info1 = Some(info); }
-                        else { self.p2 = Some(path); self.info2 = Some(info); }
-                        self.status = "MIDI loaded and analyzed successfully.".into();
-                        self.error = false;
-                    }
-                    Err(message) => {
-                        self.status = message;
-                        self.error = true;
+fn load_json(path: &Path) -> Result<SongData, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_chart_json(&text)
+}
+fn json_get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> { v.get(k) }
+fn as_str(v: Option<&Value>) -> Option<String> { v.and_then(Value::as_str).map(ToOwned::to_owned) }
+fn as_f64(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64) }
+fn as_bool(v: Option<&Value>) -> Option<bool> { v.and_then(Value::as_bool) }
+
+/// Convert Psych Engine noteData into the editor's stable absolute lane layout
+/// (opponent lanes first, player lanes second).
+/// Legacy Psych charts use mustHitSection to flip ownership. Psych v1 charts
+/// are normalized: 0..keys-1 are always player, keys..2*keys-1 are opponent.
+fn psych_lane_to_editor_lane(
+    note_data: usize,
+    must_hit_section: bool,
+    mania: usize,
+    psych_v1: bool,
+) -> Option<usize> {
+    let total_lanes = mania.clamp(2, 64);
+    let keys_per_side = total_lanes / 2;
+    if keys_per_side == 0 || note_data >= total_lanes { return None; }
+    let note_is_player = if psych_v1 {
+        note_data < keys_per_side
+    } else {
+        must_hit_section ^ (note_data >= keys_per_side)
+    };
+    Some((note_data % keys_per_side) + if note_is_player { keys_per_side } else { 0 })
+}
+
+/// Inverse of psych_lane_to_editor_lane, used when writing standard Psych JSON.
+fn editor_lane_to_psych_lane(editor_lane: usize, must_hit_section: bool, mania: usize) -> Option<usize> {
+    let total_lanes = mania.clamp(2, 64);
+    let keys_per_side = total_lanes / 2;
+    if keys_per_side == 0 || editor_lane >= total_lanes { return None; }
+    let note_is_player = editor_lane >= keys_per_side;
+    let psych_uses_upper_half = note_is_player ^ must_hit_section;
+    Some((editor_lane % keys_per_side) + if psych_uses_upper_half { keys_per_side } else { 0 })
+}
+
+fn find_deep_notes<'a>(v: &'a Value) -> Option<&'a Value> {
+    if let Some(x) = v.get("notes") { if x.is_array() { return Some(x); } }
+    match v { Value::Object(m) => m.values().find_map(find_deep_notes), Value::Array(a) => a.iter().find_map(find_deep_notes), _ => None }
+}
+fn parse_chart_json(text: &str) -> Result<SongData, String> {
+    let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let container = root.get("song").filter(|v| v.is_object()).unwrap_or(&root);
+    let mut song = SongData::default();
+    let chart_format = as_str(json_get(container, "format"))
+        .or_else(|| as_str(json_get(&root, "format")))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let psych_v1 = chart_format.starts_with("psych_v1");
+    if let Some(s) = as_str(json_get(container, "song")).or_else(|| as_str(json_get(&root, "song"))) { if !s.is_empty() { song.song = s; } }
+    if let Some(x) = as_f64(json_get(container, "bpm")).or_else(|| as_f64(json_get(&root, "bpm"))) { if x > 0.0 { song.bpm = x; } }
+    if let Some(x) = as_bool(json_get(container, "needsVoices")).or_else(|| as_bool(json_get(&root, "needsVoices"))) { song.needs_voices = x; }
+    for (field, dest) in [("player1", &mut song.player1), ("player2", &mut song.player2), ("gfVersion", &mut song.gf_version)] {
+        if let Some(s) = as_str(json_get(container, field)).or_else(|| as_str(json_get(&root, field))) { if !s.is_empty() { *dest = s; } }
+    }
+    if let Some(x) = as_f64(json_get(container, "speed")).or_else(|| as_f64(json_get(&root, "speed"))) { if x > 0.0 { song.speed = x; } }
+    if let Some(x) = as_f64(json_get(container, "mania")).or_else(|| as_f64(json_get(&root, "mania"))) { if x > 0.0 { song.mania = (x.round() as usize).clamp(2, 64); } }
+    if let Some(stage_name) = as_str(json_get(container, "stage")).or_else(|| as_str(json_get(&root, "stage"))) {
+        if !stage_name.trim().is_empty() { song.stage.name = stage_name; }
+    }
+    if let Some(stage_object) = json_get(container, "rustEditorStage")
+        .or_else(|| json_get(&root, "rustEditorStage"))
+        .filter(|value| value.is_object()) {
+        song.stage = stage_from_json(stage_object, song.stage);
+    }
+    let notes_val = json_get(container, "notes").or_else(|| json_get(&root, "notes")).or_else(|| find_deep_notes(&root));
+    let mut sections = Vec::new(); let mut start_ms = 0.0; let step_ms = 15_000.0 / song.bpm.max(1.0);
+    if let Some(array) = notes_val.and_then(Value::as_array) {
+        for section_val in array {
+            if !section_val.is_object() { continue; }
+            let length = as_f64(section_val.get("lengthInSteps")).filter(|x| *x > 0.0).or_else(|| as_f64(section_val.get("sectionBeats")).filter(|x| *x > 0.0).map(|x| x * 4.0)).unwrap_or(16.0).round().max(1.0) as usize;
+            let must_hit = as_bool(section_val.get("mustHitSection")).unwrap_or(false);
+            let mut section = Section { length_in_steps: length, must_hit_section: must_hit, notes: Vec::new() };
+            if let Some(note_array) = section_val.get("sectionNotes").and_then(Value::as_array) {
+                for note_value in note_array {
+                    let tuple = match note_value.as_array() { Some(a) if a.len() >= 3 => a, _ => continue };
+                    let global_time = tuple[0].as_f64().unwrap_or(0.0);
+                    let lane_number = tuple[1].as_f64().unwrap_or(-1.0).round();
+                    let sustain = tuple[2].as_f64().unwrap_or(0.0).max(0.0);
+                    if lane_number >= 0.0 && lane_number < song.mania as f64 {
+                        let note_data = lane_number as usize;
+                        if let Some(lane) = psych_lane_to_editor_lane(note_data, must_hit, song.mania, psych_v1) {
+                            section.notes.push(Note {
+                                time_ms: (global_time - start_ms).max(0.0),
+                                lane,
+                                sustain_ms: sustain,
+                            });
+                        }
                     }
                 }
             }
+            start_ms += length as f64 * step_ms;
+            sections.push(section);
         }
     }
-    fn choose_audio(&mut self, instrumental: bool) {
-        let title = if instrumental { "Select instrumental audio (Inst.ogg)" } else { "Select vocals audio (optional)" };
-        if let Some(path) = rfd::FileDialog::new().set_title(title).add_filter("OGG audio", &["ogg"]).pick_file() {
-            if !path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ogg")).unwrap_or(false) {
-                self.status = "Please choose an .ogg audio file.".into();
-                self.error = true;
-                return;
+    if !sections.is_empty() { song.notes = sections; }
+    let compressed_value = json_get(container, "rustEditorCompressedPatterns")
+        .or_else(|| json_get(&root, "rustEditorCompressedPatterns"));
+    if let Some(array) = compressed_value.and_then(Value::as_array) {
+        for item in array {
+            let section_index = item.get("sectionIndex").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let start_ms = item.get("startMs").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            let row_step_ms = item.get("rowStepMs").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            let rows = item.get("rows").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let lane_from = item.get("laneFrom").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let lane_to = item.get("laneTo").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let density_input = item.get("density").and_then(Value::as_str).unwrap_or("");
+            let density = match normalize_count_input(density_input) { Ok(value) => value, Err(_) => continue };
+            let strength_rows = item.get("strengthRows").and_then(Value::as_f64).unwrap_or(rows as f64);
+            let note_count_per_lane = item.get("noteCountPerLane").and_then(Value::as_str)
+                .and_then(normalize_positive_decimal_integer)
+                .unwrap_or_else(|| decimal_mul_small(&density, rows as u64));
+            if section_index >= song.notes.len() || !start_ms.is_finite() || start_ms < 0.0
+                || !row_step_ms.is_finite() || row_step_ms <= 0.0
+                || rows == 0 || rows > MAX_COMPRESSED_PATTERN_ROWS
+                || !strength_rows.is_finite() || strength_rows <= 0.0
+                || strength_rows > rows as f64 || strength_rows.ceil() as usize != rows
+                || lane_from > lane_to || lane_to >= song.mania {
+                continue;
             }
-            if instrumental { self.inst_audio = Some(path); }
-            else { self.vocals_audio = Some(path); }
-            self.status = if instrumental { "Instrumental audio selected." } else { "Vocals audio selected; it will be exported as Voices.ogg for Psych Engine." }.into();
-            self.error = false;
+            song.compressed_patterns.push(CompressedSpamPattern {
+                section_index, start_ms, row_step_ms, rows, density, strength_rows,
+                note_count_per_lane, lane_from, lane_to,
+            });
         }
     }
-    fn export(&mut self) {
-        if self.load_rx.is_some() {
-            self.status = "Wait for the selected MIDI to finish loading before exporting.".into();
-            self.error = true;
-            return;
+    Ok(song)
+}
+
+struct BinCursor { data: Vec<u8>, pos: usize }
+impl BinCursor {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> { if self.pos + n > self.data.len() { return Err("Unexpected end of BIN file".into()); } let s = &self.data[self.pos..self.pos+n]; self.pos += n; Ok(s) }
+    fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    fn i64(&mut self) -> Result<i64, String> { Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap())) }
+    fn f64(&mut self) -> Result<f64, String> { Ok(f64::from_be_bytes(self.take(8)?.try_into().unwrap())) }
+    fn boolean(&mut self) -> Result<bool, String> { Ok(self.take(1)?[0] != 0) }
+    fn string(&mut self) -> Result<String, String> { let n = self.i32()?; if n < 0 || n > 16 * 1024 * 1024 { return Err("Invalid BIN string length".into()); } String::from_utf8(self.take(n as usize)?.to_vec()).map_err(|e| e.to_string()) }
+}
+/// Small streaming reader used for FNFEBIN4/FNFEBIN5 so decompression does not first
+/// materialize the entire uncompressed chart in a second giant Vec<u8>.
+struct BinStreamCursor<R: Read> {
+    reader: R,
+}
+impl<R: Read> BinStreamCursor<R> {
+    fn new(reader: R) -> Self { Self { reader } }
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut bytes = [0u8; N];
+        self.reader.read_exact(&mut bytes).map_err(|e| format!("Truncated or unreadable compressed BIN chart: {e}"))?;
+        Ok(bytes)
+    }
+    fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_be_bytes(self.bytes::<4>()?)) }
+    fn i64(&mut self) -> Result<i64, String> { Ok(i64::from_be_bytes(self.bytes::<8>()?)) }
+    fn f64(&mut self) -> Result<f64, String> { Ok(f64::from_be_bytes(self.bytes::<8>()?)) }
+    fn boolean(&mut self) -> Result<bool, String> { Ok(self.bytes::<1>()?[0] != 0) }
+    fn string(&mut self) -> Result<String, String> {
+        let length = self.i32()?;
+        if length < 0 || length > 16 * 1024 * 1024 {
+            return Err("Invalid FNFEBIN4 string length".into());
         }
-        if self.p1.is_none() {
-            self.status="Select a MIDI file before exporting the chart.".into();self.error=true;return;
+        let mut bytes = vec![0u8; length as usize];
+        self.reader.read_exact(&mut bytes).map_err(|e| format!("Truncated FNFEBIN4 string: {e}"))?;
+        String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 in FNFEBIN4 string: {e}"))
+    }
+    fn ensure_eof(&mut self) -> Result<(), String> {
+        let mut extra = [0u8; 1];
+        match self.reader.read(&mut extra) {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("Unexpected trailing data after FNFEBIN4 chart".into()),
+            Err(e) => Err(format!("Could not verify compressed chart end: {e}")),
         }
-        if self.mode==Mode::Dual && self.p2.is_none() {
-            self.status="Two-MIDI mode needs both MIDI slots. Add the second MIDI first.".into();self.error=true;return;
+    }
+}
+
+fn load_compressed_binary(path: &Path) -> Result<SongData, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|e| format!("Not a valid Zstandard-compressed chart: {e}"))?;
+    load_binary_v5_or_v4(decoder)
+}
+
+fn load_binary_v5_or_v4<R: Read>(reader: R) -> Result<SongData, String> {
+    const MAX_SECTIONS: i64 = 1_000_000;
+    const MAX_PATTERNS: i64 = 1_000_000;
+    const MAX_NOTES_PER_SECTION: i64 = 100_000_000;
+
+    let mut cursor = BinStreamCursor::new(reader);
+    let magic = cursor.string()?;
+    if magic != "FNFEBIN4" && magic != "FNFEBIN5" {
+        return Err(format!("Unsupported compressed BIN payload: {magic}"));
+    }
+
+    let mut song = SongData::default();
+    song.song = cursor.string()?;
+    song.bpm = cursor.f64()?.max(1.0);
+    song.needs_voices = cursor.boolean()?;
+    song.player1 = cursor.string()?;
+    song.player2 = cursor.string()?;
+    song.gf_version = cursor.string()?;
+    song.speed = cursor.f64()?.max(0.1);
+    song.mania = (cursor.i32()?.max(2) as usize).clamp(2, 64);
+    if magic == "FNFEBIN5" {
+        song.stage.name = cursor.string()?;
+        song.stage.directory = cursor.string()?;
+        song.stage.default_zoom = cursor.f64()?.clamp(0.05, 10.0);
+        song.stage.camera_speed = cursor.f64()?.clamp(0.01, 10.0);
+        song.stage.is_pixel_stage = cursor.boolean()?;
+        song.stage.gf_x = cursor.f64()?;
+        song.stage.gf_y = cursor.f64()?;
+        song.stage.dad_x = cursor.f64()?;
+        song.stage.dad_y = cursor.f64()?;
+        song.stage.bf_x = cursor.f64()?;
+        song.stage.bf_y = cursor.f64()?;
+        if song.stage.name.trim().is_empty() { song.stage.name = "stage".into(); }
+        if !song.stage.default_zoom.is_finite() { song.stage.default_zoom = 0.9; }
+        if !song.stage.camera_speed.is_finite() { song.stage.camera_speed = 1.0; }
+        for value in [song.stage.gf_x, song.stage.gf_y, song.stage.dad_x, song.stage.dad_y, song.stage.bf_x, song.stage.bf_y] {
+            if !value.is_finite() { return Err("Invalid non-finite stage character coordinate".into()); }
         }
-        if self.inst_audio.is_none() {
-            self.status="Instrumental audio is required. Select your Inst.ogg file first. Vocals are optional.".into();self.error=true;return;
+    }
+
+    let section_count = cursor.i64()?;
+    if !(0..=MAX_SECTIONS).contains(&section_count) {
+        return Err(format!("Invalid FNFEBIN4 section count: {section_count}"));
+    }
+    song.notes.clear();
+    song.notes.try_reserve(section_count as usize)
+        .map_err(|e| format!("Could not allocate section table: {e}"))?;
+    let step_ms = 15_000.0 / song.bpm;
+    let mut section_start_ms = 0.0;
+
+    for _ in 0..section_count {
+        let length = cursor.i32()?.max(1) as usize;
+        let must_hit = cursor.boolean()?;
+        let note_count = cursor.i64()?;
+        if !(0..=MAX_NOTES_PER_SECTION).contains(&note_count) {
+            return Err(format!("Invalid FNFEBIN4 note count: {note_count}"));
         }
-        if self.song.trim().is_empty() {
-            self.status="Enter a song name before exporting.".into();self.error=true;return;
-        }
-        let speed = match self.speed_input.trim().parse::<f32>() {
-            Ok(v) if v.is_finite() && (1.0..=1000.0).contains(&v) => v,
-            _ => { self.status="Scroll speed must be a number from 1 to 1000.".into();self.error=true;return; }
-        };
-        // The UI accepts a fractional number of millions, e.g. 12.5 means 12,500,000 notes.
-        let max_notes_per_part = match self.max_notes_per_split_input.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() && (10.0..=100.0).contains(&v) => (v * 1_000_000.0) as usize,
-            _ => {
-                self.status="Max notes per split must be a number from 10 to 100 (millions of notes).".into();
-                self.error=true;
-                return;
+        let mut section = Section { length_in_steps: length, must_hit_section: must_hit, notes: Vec::new() };
+        section.notes.try_reserve(note_count as usize)
+            .map_err(|e| format!("Could not allocate section notes: {e}"))?;
+        for _ in 0..note_count {
+            let global_time = cursor.f64()?;
+            let lane = cursor.i32()?;
+            let sustain = cursor.f64()?;
+            if lane >= 0 && (lane as usize) < song.mania {
+                section.notes.push(Note {
+                    time_ms: (global_time - section_start_ms).max(0.0),
+                    lane: lane as usize,
+                    sustain_ms: sustain.max(0.0),
+                });
             }
-        };
-        // Export consumes the large in-memory note vector to avoid duplicating it.
-        // If the user exports again, reload off-thread rather than freezing the UI.
-        if self.info1.as_ref().map(|info| info.notes.is_empty()).unwrap_or(true) {
-            let path = match self.p1.as_ref() { Some(path) => path.clone(), None => return };
-            if self.start_midi_load(true, path) {
-                self.status = "Reloading MIDI 1 in the background after the previous export. Once it finishes, press EXPORT again.".into();
-                self.error = false;
-            }
-            return;
         }
-        if self.mode == Mode::Dual && self.info2.as_ref().map(|info| info.notes.is_empty()).unwrap_or(true) {
-            let path = match self.p2.as_ref() { Some(path) => path.clone(), None => return };
-            if self.start_midi_load(false, path) {
-                self.status = "Reloading MIDI 2 in the background after the previous export. Once it finishes, press EXPORT again.".into();
-                self.error = false;
-            }
-            return;
-        }
-        let destination = match rfd::FileDialog::new()
-            .set_directory(self.output.as_deref().unwrap_or(Path::new(".")))
-            .set_title("Choose where to create the Psych Engine mod folder")
-            .pick_folder() {
-                Some(p) => p,
-                None => return,
-            };
-        // Notes are already loaded (or the async reload above returned before reaching here).
-        let mut bpm = 120.0;
-        let mut notes = if let Some(info) = self.info1.as_mut() {
-            bpm = info.bpm;
-            std::mem::take(&mut info.notes)
-        } else { Vec::new() };
-        if self.mode == Mode::Dual {
-            if let Some(info) = self.info2.as_mut() {
-                let mut second_notes = std::mem::take(&mut info.notes);
-                for note in &mut second_notes { note.player_two = true; }
-                notes.append(&mut second_notes);
-            }
-        }
-        let uses_histogram_mapper = matches!(self.style, Style::Midi2PsychMapping | Style::Midi2PsychExact) || self.mapping == Mapping::SmartBalance;
-        let pitch_map = if uses_histogram_mapper { balanced_pitch_map(&notes) } else { [0i32; 128] };
-        if self.style == Style::Midi2PsychExact {
-            apply_midi2psych_exact_placement(&mut notes, bpm, self.mode == Mode::Dual, &pitch_map);
-        } else if self.style == Style::Midi2PsychMapping {
-            apply_midi2psych_placement(&mut notes, bpm, self.mode == Mode::Dual, &pitch_map);
-        } else if notes.len() > 10_000 {
-            notes.par_sort_unstable_by(|a, b| a.ms.total_cmp(&b.ms).then(a.pitch.cmp(&b.pitch)));
-        } else {
-            notes.sort_unstable_by(|a,b| a.ms.total_cmp(&b.ms).then(a.pitch.cmp(&b.pitch)));
-        }
-        let inst_audio=match self.inst_audio.clone(){Some(p)=>p,None=>return};
-        let mut plan=PendingExport {
-            destination, notes, bpm, speed, song:self.song.trim().to_string(), player:self.player.trim().to_string(),
-            opponent:self.opponent.trim().to_string(), stage:self.stage.trim().to_string(), mapping:self.mapping,
-            style:self.style, pitch_map, dual:self.mode==Mode::Dual, sustain:self.sustain, needs_voices:self.vocals_audio.is_some(), inst_audio,
-            vocals_audio:self.vocals_audio.clone(), mod_name:self.mod_name.trim().to_string(),
-            include_template:self.include_template, cap:self.json_cap, max_notes_per_part, estimated_bytes:0,
-        };
-        plan.estimated_bytes=estimate_json_bytes(&plan.notes,plan.bpm);
-        if plan.estimated_bytes >= plan.cap.bytes()
-            || plan.estimated_bytes >= MAX_JSON_BYTES
-            || plan.notes.len() > plan.max_notes_per_part
+        section_start_ms += section.length_in_steps as f64 * step_ms;
+        song.notes.push(section);
+    }
+    if song.notes.is_empty() {
+        song.notes.push(Section::default());
+    }
+
+    let pattern_count = cursor.i64()?;
+    if !(0..=MAX_PATTERNS).contains(&pattern_count) {
+        return Err(format!("Invalid FNFEBIN4 compressed-pattern count: {pattern_count}"));
+    }
+    song.compressed_patterns.try_reserve(pattern_count as usize)
+        .map_err(|e| format!("Could not allocate compressed-pattern table: {e}"))?;
+
+    for _ in 0..pattern_count {
+        let section_index_raw = cursor.i64()?;
+        let start_ms = cursor.f64()?;
+        let row_step_ms = cursor.f64()?;
+        let rows_raw = cursor.i64()?;
+        let density_input = cursor.string()?;
+        let strength_rows = cursor.f64()?;
+        let note_count_input = cursor.string()?;
+        let lane_from_raw = cursor.i32()?;
+        let lane_to_raw = cursor.i32()?;
+
+        let density = normalize_count_input(&density_input)
+            .map_err(|e| format!("Invalid compressed-pattern density: {e}"))?;
+        let note_count_per_lane = normalize_positive_decimal_integer(&note_count_input)
+            .ok_or_else(|| "Invalid compressed-pattern note count".to_string())?;
+        let section_index = usize::try_from(section_index_raw)
+            .map_err(|_| "Invalid compressed-pattern section index".to_string())?;
+        let rows = usize::try_from(rows_raw)
+            .map_err(|_| "Invalid compressed-pattern row count".to_string())?;
+        let lane_from = usize::try_from(lane_from_raw)
+            .map_err(|_| "Invalid compressed-pattern starting lane".to_string())?;
+        let lane_to = usize::try_from(lane_to_raw)
+            .map_err(|_| "Invalid compressed-pattern ending lane".to_string())?;
+
+        if section_index >= song.notes.len()
+            || !start_ms.is_finite() || start_ms < 0.0
+            || !row_step_ms.is_finite() || row_step_ms <= 0.0
+            || rows == 0 || rows > MAX_COMPRESSED_PATTERN_ROWS
+            || !strength_rows.is_finite() || strength_rows <= 0.0
+            || strength_rows > rows as f64 || strength_rows.ceil() as usize != rows
+            || lane_from > lane_to || lane_to >= song.mania
         {
-            self.open_split_prompt(plan);
-            return;
+            return Err("Invalid compressed-pattern metadata in FNFEBIN4".into());
         }
-        match self.make_mod(&plan,false,false) {
-            Ok((folder,parts,total_bytes))=>self.finish_export_status(&plan,folder,parts,total_bytes),
-            Err(e) if e.starts_with("SPLIT_REQUIRED:") => {
-                let actual=e.trim_start_matches("SPLIT_REQUIRED:").parse::<u64>().unwrap_or(plan.estimated_bytes);
-                plan.estimated_bytes=actual;
-                self.open_split_prompt(plan);
-            }
-            Err(e)=>{self.status=format!("Export failed: {e}");self.error=true;}
-        }
-    }
-
-    fn open_split_prompt(&mut self, plan: PendingExport) {
-        self.status=format!("Chart JSON is estimated at {}. Choose whether to split it.",pretty_bytes(plan.estimated_bytes));
-        self.error=false;
-        self.pending_export=Some(plan);
-        self.split_prompt=true;
-    }
-
-    fn finish_export_status(&mut self, plan:&PendingExport, folder:PathBuf, parts:usize, total_bytes:u64) {
-        self.output=Some(plan.destination.clone());
-        let id=song_id(&plan.song);
-        let split_note=if parts>1 {
-            format!("\nSplit into {parts} separate song entries ({} total chart JSON).\nEach part has its own chart and audio folder and is listed in weeks/week-{id}.json. Each part uses the full original audio but contains only its assigned notes. Manifest: data/{id}/{id}.split-manifest.json.",pretty_bytes(total_bytes))
-        } else { String::new() };
-        self.status=format!(
-            "Psych Engine mod exported successfully!\n{}\n\nChart: data/{id}/{id}.json\nAudio: songs/{id}/Inst.ogg{}\nWeek: weeks/week-{id}.json{}",
-            folder.display(), if plan.needs_voices { " + Voices.ogg" } else { " (instrumental only)" }, split_note
-        );
-        self.error=false;
-    }
-
-    fn make_mod(&self, plan: &PendingExport, split: bool, ignore_selected_cap: bool) -> Result<(PathBuf, usize, u64), String> {
-        let folder = plan.destination.join(safe_name(&plan.mod_name));
-        if folder.exists() {
-            return Err(format!("Mod folder already exists: {}. Choose another mod name or destination so existing files aren't overwritten.", folder.display()));
-        }
-        if plan.notes.is_empty() { return Err("No notes were selected.".into()); }
-
-        let pitch_map = &plan.pitch_map;
-        let (min_pitch, max_pitch) = pitch_bounds(&plan.notes);
-        let single_temp: Option<(PathBuf, u64)> = if !split {
-            // Stream to a temporary disk file and stop as soon as a cap is exceeded.
-            // The complete JSON is never materialized as a single giant String.
-            let temp_path = unique_temp_path(&plan.destination, "chart");
-            let byte_limit = if ignore_selected_cap { MAX_JSON_BYTES } else { plan.cap.bytes().min(MAX_JSON_BYTES) };
-            match write_chart_file(
-                &temp_path, plan, &plan.notes, pitch_map, min_pitch, max_pitch, false, byte_limit, &plan.song,
-            ) {
-                Ok(bytes) => Some((temp_path, bytes)),
-                Err(e) if e.starts_with("SPLIT_REQUIRED:") => return Err(e),
-                Err(e) => return Err(e),
-            }
-        } else { None };
-
-        let result = (|| -> Result<(usize, u64), String> {
-            let template = Path::new("assets/Andres-First-Mod");
-            if plan.include_template && template.exists() {
-                copy_dir(template, &folder).map_err(|e| e.to_string())?;
-            } else {
-                fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            }
-            let id = song_id(&plan.song);
-            let data_root = folder.join("data");
-            fs::create_dir_all(&data_root).map_err(|e| e.to_string())?;
-
-            let mut part_metadata: Vec<serde_json::Value> = Vec::new();
-            let mut song_ids: Vec<String> = Vec::new();
-            let mut total_bytes = 0u64;
-            let mut part_count = 0usize;
-            if let Some((temp_path, bytes)) = single_temp.as_ref() {
-                let data_dir = data_root.join(&id);
-                fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-                let final_path = data_dir.join(format!("{id}.json"));
-                if final_path.exists() { fs::remove_file(&final_path).map_err(|e| e.to_string())?; }
-                fs::rename(temp_path, &final_path).map_err(|e| format!("Couldn't move completed chart JSON into the mod folder: {e}"))?;
-                total_bytes = *bytes;
-                part_count = 1;
-                song_ids.push(id.clone());
-                part_metadata.push(serde_json::json!({
-                    "songId": id,
-                    "file": format!("data/{id}/{id}.json"), "bytes": bytes, "notes": plan.notes.len(),
-                    "firstNoteMs": plan.notes.first().map(|n| n.ms),
-                    "lastNoteMs": plan.notes.last().map(|n| n.ms)
-                }));
-            } else {
-                let cap = plan.cap.bytes().min(MAX_JSON_BYTES);
-                // The first chunk retains the original song ID. Every later chunk gets
-                // its own data/<song-id>/<song-id>.json and songs/<song-id>/ audio folder,
-                // so Psych Engine can list and load each chart as an independent song.
-                // Use the user-selected note limit, while still starting conservatively
-                // based on the JSON-size cap. The actual serialized size is checked below.
-                let initial = (cap / 28).max(1).min(plan.max_notes_per_part as u64) as usize;
-                let mut chunk_size = initial.max(1);
-                let mut start = 0usize;
-                while start < plan.notes.len() {
-                    let part_number = part_count + 1;
-                    let part_id = if part_number == 1 {
-                        id.clone()
-                    } else {
-                        format!("{id}-part-{part_number:03}")
-                    };
-                    // Keep the chart's display name human-readable while suffixing it
-                    // in the same way song_id() derives the corresponding folder ID.
-                    let part_chart_name = if part_number == 1 {
-                        plan.song.clone()
-                    } else {
-                        format!("{}-part-{part_number:03}", plan.song)
-                    };
-                    let mut end = start.saturating_add(chunk_size).min(plan.notes.len());
-                    let (temp_path, bytes) = loop {
-                        let candidate_path = unique_temp_path(&data_root, "part");
-                        match write_chart_file(
-                            &candidate_path, plan, &plan.notes[start..end], pitch_map,
-                            min_pitch, max_pitch, true, cap, &part_chart_name,
-                        ) {
-                            Ok(bytes) => break (candidate_path, bytes),
-                            Err(e) if e.starts_with("SPLIT_REQUIRED:") => {
-                                if end - start <= 1 {
-                                    return Err(format!("Even a one-note JSON part exceeds the selected {} limit because of chart metadata.", plan.cap.label()));
-                                }
-                                end = start + (end - start) / 2;
-                                chunk_size = (end - start).max(1);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    };
-
-                    let part_data_dir = data_root.join(&part_id);
-                    fs::create_dir_all(&part_data_dir).map_err(|e| e.to_string())?;
-                    let file_name = format!("{part_id}.json");
-                    let final_path = part_data_dir.join(&file_name);
-                    if final_path.exists() { fs::remove_file(&final_path).map_err(|e| e.to_string())?; }
-                    fs::rename(&temp_path, &final_path).map_err(|e| format!("Couldn't finalize JSON part: {e}"))?;
-
-                    let slice = &plan.notes[start..end];
-                    part_metadata.push(serde_json::json!({
-                        "songId": part_id,
-                        "file": format!("data/{part_id}/{file_name}"), "bytes": bytes, "notes": slice.len(),
-                        "firstNoteMs": slice.first().map(|n| n.ms),
-                        "lastNoteMs": slice.last().map(|n| n.ms)
-                    }));
-                    song_ids.push(part_id);
-                    total_bytes = total_bytes.saturating_add(bytes);
-                    part_count += 1;
-                    start = end;
-                }
-                if part_count > 1 {
-                    let manifest = serde_json::json!({
-                        "format": "midi-to-psych-rust-split-songs-v2",
-                        "originalSong": plan.song,
-                        "maxPartBytes": cap,
-                        "maxPartNotes": plan.max_notes_per_part,
-                        "partCount": part_count,
-                        "partsAreSeparateSongs": true,
-                        "audioBehavior": "Each part has its own Inst.ogg and optional Voices.ogg folders, copied from the full original audio. Chart note timestamps remain at their original positions, so each part plays against the full-length audio and contains only its assigned notes.",
-                        "parts": part_metadata,
-                        "compatibilityNote": "Each part is listed as a separate song in the generated Week JSON. Standard Psych Engine does not merge the parts into one chart; play a part to hear the full original audio with only that part's notes."
-                    });
-                    let manifest_dir = data_root.join(&id);
-                    fs::create_dir_all(&manifest_dir).map_err(|e| e.to_string())?;
-                    fs::write(
-                        manifest_dir.join(format!("{id}.split-manifest.json")),
-                        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-                    ).map_err(|e| e.to_string())?;
-                }
-            }
-
-            // Each chart has its own song folder. The complete source audio is copied
-            // into every song folder, and the chart keeps original note timestamps.
-            for song_id in &song_ids {
-                let song_dir = folder.join("songs").join(song_id);
-                fs::create_dir_all(&song_dir).map_err(|e| e.to_string())?;
-                fs::copy(&plan.inst_audio, song_dir.join("Inst.ogg"))
-                    .map_err(|e| format!("Couldn't copy instrumental audio for {song_id}: {e}"))?;
-                if let Some(vocals) = &plan.vocals_audio {
-                    fs::copy(vocals, song_dir.join("Voices.ogg"))
-                        .map_err(|e| format!("Couldn't copy vocals audio for {song_id}: {e}"))?;
-                }
-            }
-
-            let weeks_dir = folder.join("weeks");
-            fs::create_dir_all(&weeks_dir).map_err(|e| e.to_string())?;
-            let week_songs: Vec<serde_json::Value> = song_ids.iter()
-                .map(|song_id| serde_json::json!([song_id, plan.opponent, [146, 113, 253]]))
-                .collect();
-            let week = serde_json::json!({
-                "songs": week_songs,
-                "hiddenUntilUnlocked": false,
-                "hideFreeplay": false,
-                "weekBackground": plan.stage,
-                "difficulties": "",
-                "weekCharacters": [plan.opponent, plan.player, "gf"],
-                "storyName": format!("{} Week", plan.song),
-                "weekName": format!("{} Week", plan.song),
-                "hideStoryMode": false,
-                "weekBefore": "tutorial",
-                "startUnlocked": true
-            });
-            let week_path = weeks_dir.join(format!("week-{id}.json"));
-            fs::write(&week_path, serde_json::to_string_pretty(&week).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-
-            let pack = serde_json::json!({
-                "name": plan.mod_name.trim(),
-                "description": format!("MIDI chart pack for {}", plan.song),
-                "restart": false,
-                "runsGlobally": false,
-                "color": [170, 0, 255],
-                "iconFramerate": 10
-            });
-            fs::write(folder.join("pack.json"), serde_json::to_string_pretty(&pack).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            let split_readme = if part_count > 1 {
-                format!("\n\nSPLIT CHARTS: The original chart was split into {part_count} separate songs. Each entry is listed in weeks/week-{id}.json. Each part has its own chart under data/<song-id>/<song-id>.json and its own audio under songs/<song-id>/. Every part uses the full original audio and contains only its assigned notes, retaining their original timestamps. The manifest is data/{id}/{id}.split-manifest.json. Selecting one part does not automatically play notes from the other parts.")
-            } else { String::new() };
-            let chart_readme = if split && part_count > 1 {
-                format!("The exported split songs are listed in weeks/week-{id}.json. See data/{id}/{id}.split-manifest.json for the complete chart-part list.")
-            } else {
-                format!("The chart is in data/{id}/{id}.json.")
-            };
-            fs::write(folder.join("MIDI-TO-PSYCH-README.txt"), format!(
-                "Generated by MIDI to Psych Rust\nMod: {mod_name}\nSong: {song}\nScroll speed: {speed}\nMapping: {mapping:?}\nStyle: {style}\nVocals: {vocals}\nJSON size cap: {cap}\nMax notes per split: {max_notes}\n\nInstall by placing this mod folder in your Psych Engine mods directory. {chart_readme} Audio folders are under songs/<song-id>/. The week file is in weeks/week-{id}.json. Vocals, when supplied, are exported as Voices.ogg (Psych Engine's expected filename).{split_readme}",
-                mod_name=plan.mod_name, song=plan.song, speed=plan.speed, mapping=plan.mapping,
-                style=plan.style.label(), cap=plan.cap.label(), max_notes=plan.max_notes_per_part,
-                vocals=if plan.vocals_audio.is_some() { "included" } else { "not included (instrumental-only)" },
-                id=id, chart_readme=chart_readme, split_readme=split_readme
-            )).map_err(|e| e.to_string())?;
-            Ok((part_count, total_bytes))
-        })();
-
-        match result {
-            Ok((parts, total_bytes)) => Ok((folder, parts, total_bytes)),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&folder);
-                if let Some((temp_path, _)) = single_temp.as_ref() { let _ = fs::remove_file(temp_path); }
-                Err(e)
-            }
-        }
-    }
-
-    fn resolve_split_prompt(&mut self, split_now:bool) {
-        self.split_prompt=false;
-        let plan=match self.pending_export.take(){Some(p)=>p,None=>return};
-        match self.make_mod(&plan,split_now,!split_now) {
-            Ok((folder,parts,total_bytes))=>self.finish_export_status(&plan,folder,parts,total_bytes),
-            Err(e) if e.starts_with("SPLIT_REQUIRED:") => {
-                let bytes=e.trim_start_matches("SPLIT_REQUIRED:").parse::<u64>().unwrap_or(plan.estimated_bytes);
-                self.status=format!("The serialized chart reached {} and exceeds the 2.1 GB maximum. Choose Yes Split on the next export attempt.",pretty_bytes(bytes));
-                self.error=true;
-            }
-            Err(e)=>{self.status=format!("Export failed: {e}");self.error=true;}
-        }
-    }
-
-}
-fn song_id(s:&str)->String { safe_name(s).to_lowercase() }
-fn safe_name(s:&str)->String { let x:String=s.chars().map(|c|if c.is_ascii_alphanumeric()||c=='-'||c=='_' {c}else if c.is_whitespace(){'-'}else{'_'}).collect(); let x=x.trim_matches('-').to_string(); if x.is_empty(){"Untitled".into()}else{x} }
-fn copy_dir(src:&Path,dst:&Path)->std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {let e=entry?;let target=dst.join(e.file_name());if e.file_type()?.is_dir(){copy_dir(&e.path(),&target)?;}else{fs::copy(e.path(),target)?;}}
-    Ok(())
-}
-impl eframe::App for App {
-    fn update(&mut self, ctx:&egui::Context, _frame:&mut eframe::Frame) {
-        self.poll_midi_load(ctx);
-        let visuals=egui::Visuals::dark();ctx.set_visuals(visuals);
-        egui::CentralPanel::default().show(ctx,|ui|{
-            egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui|{
-                ui.vertical(|ui|{
-                    ui.heading(egui::RichText::new("MIDI → PSYCH").size(30.0).strong().color(egui::Color32::from_rgb(139,113,255)));
-                    ui.label("RUST EDITION  •  MIDI MAPPER + MOD BUILDER");
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label("v0.1.0");});
-            });
-            ui.add_space(10.0);
-            ui.group(|ui|{
-                ui.heading("01  •  Choose MIDI mode");
-                ui.horizontal(|ui|{
-                    ui.selectable_value(&mut self.mode,Mode::Single,"Single MIDI Only");
-                    ui.selectable_value(&mut self.mode,Mode::Dual,"2 MIDIs");
-                });
-                ui.label(if self.mode==Mode::Single {"Y = original MIDI-to-chart mode. Load one MIDI."}else{"N / two-MIDI path = combine two MIDI sources into one chart."});
-                ui.add_space(6.0);
-                let midi_loading = self.load_rx.is_some();
-                ui.horizontal(|ui|{
-                    if ui.add_enabled(!midi_loading, egui::Button::new("＋ Select MIDI 1")).clicked(){self.choose(true);}
-                    if ui.add_enabled(!midi_loading, egui::Button::new("＋ Select MIDI 2")).clicked(){self.choose(false);}
-                    if midi_loading { ui.spinner(); ui.label("Reading MIDI…"); }
-                    else if self.mode==Mode::Single {ui.label("MIDI 2 is ignored in Single mode.");}
-                });
-                ui.label(format!("MIDI 1: {}",self.p1.as_ref().map(|p|p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("Not selected".into())));
-                ui.label(format!("MIDI 2: {}",self.p2.as_ref().map(|p|p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("Not selected".into())));
-                if let Some(i)=&self.info1 {ui.small(format!("MIDI 1 • {} tracks • {} notes • {:.1} BPM • {:.1}s",i.tracks,i.note_count,i.bpm,i.duration/1000.0));}
-                if self.mode==Mode::Dual {if let Some(i)=&self.info2 {ui.small(format!("MIDI 2 • {} tracks • {} notes • {:.1} BPM • {:.1}s",i.tracks,i.note_count,i.bpm,i.duration/1000.0));}}
-            });
-            ui.add_space(8.0);
-            ui.columns(2,|cols|{
-                cols[0].group(|ui|{
-                    ui.heading("02  •  Chart style");
-                    ui.label("Mapper");
-                    egui::ComboBox::from_id_salt("mapper").selected_text(match self.mapping{
-                        Mapping::AccurateRanges=>"MIDI-to-chart accurate ranges",
-                        Mapping::Adaptive=>"Adaptive pitch range",
-                        Mapping::SmartBalance=>"Smart pitch balance",
-                        Mapping::SniffPlacement=>"Sniff Placement",
-                        Mapping::MoreAccurate=>"More Accurate",
-                        Mapping::Jordans=>"Jordans Mapping",
-                    }).show_ui(ui,|ui|{
-                        ui.selectable_value(&mut self.mapping,Mapping::AccurateRanges,"MIDI-to-chart accurate ranges");
-                        ui.selectable_value(&mut self.mapping,Mapping::Adaptive,"Adaptive pitch range");
-                        ui.selectable_value(&mut self.mapping,Mapping::SmartBalance,"Smart pitch balance");
-                        ui.selectable_value(&mut self.mapping,Mapping::SniffPlacement,"Sniff Placement");
-                        ui.selectable_value(&mut self.mapping,Mapping::MoreAccurate,"More Accurate");
-                        ui.selectable_value(&mut self.mapping,Mapping::Jordans,"Jordans Mapping");
-                    });
-                    ui.label("Play style");
-                    egui::ComboBox::from_id_salt("style").selected_text(self.style.label()).show_ui(ui,|ui|{
-                        ui.selectable_value(&mut self.style,Style::Classic,"Classic");
-                        ui.selectable_value(&mut self.style,Style::Stream,"Stream");
-                        ui.selectable_value(&mut self.style,Style::ChordFriendly,"Chord-friendly");
-                        ui.selectable_value(&mut self.style,Style::Midi2PsychMapping,"Midi2Psych Mapping (legacy)");
-                        ui.selectable_value(&mut self.style,Style::Midi2PsychExact,"MIDI2Psych Exact");
-                        ui.selectable_value(&mut self.style,Style::Sniff,"SNIFF");
-                        ui.selectable_value(&mut self.style,Style::MoreAccurate,"More Accurate");
-                        ui.selectable_value(&mut self.style,Style::Jordans,"Jordans Playstyle");
-                    });
-                    if self.style == Style::Midi2PsychExact {
-                        ui.small("Ports MIDI2Psych's greedy pitch histogram and 1 ms same-lane collision placement from the supplied C++ source.");
-                    } else if self.style == Style::Midi2PsychMapping {
-                        ui.small("Uses the earlier Rust MIDI2Psych-style mapping and collision placement.");
-                    } else if self.style == Style::Jordans || self.mapping == Mapping::Jordans {
-                        ui.small("Jordans: pitch→lane tables reverse-engineered from Sonorous (SNIFF ver.7) + Player/Bambi MIDIs. Exact times, dual MIDI1=player MIDI2=opponent, section-aware mustHit. Closest match to sonorous.json.");
-                    } else if self.style == Style::MoreAccurate || self.mapping == Mapping::MoreAccurate {
-                        ui.small("More Accurate = high-key SNIFF keys (E7–B7). Exact times. mustHit flips who sits on lanes 0–3.");
-                    } else if self.style == Style::Sniff || self.mapping == Mapping::SniffPlacement {
-                        ui.small("SNIFF: opponent B7/A♯7/A7/G♯7 → L/D/U/R, player G7/F♯7/F7/E7 → L/D/U/R. In single-MIDI mode the pitch keys pick the side. In 2-MIDI mode MIDI 1 is the player and MIDI 2 is the opponent.");
-                    }
-                    ui.checkbox(&mut self.sustain,"Preserve sustain durations");
-                    ui.horizontal(|ui| {
-                        ui.label("Scroll speed (1–1000)");
-                        ui.add(egui::TextEdit::singleline(&mut self.speed_input).desired_width(100.0).hint_text("e.g. 2.5"));
-                    });
-                });
-                cols[1].group(|ui|{
-                    ui.heading("03  •  Song metadata");
-                    ui.label("Song name");ui.text_edit_singleline(&mut self.song);
-                    ui.label("Player 1");ui.text_edit_singleline(&mut self.player);
-                    ui.label("Player 2");ui.text_edit_singleline(&mut self.opponent);
-                    ui.label("Stage");ui.text_edit_singleline(&mut self.stage);
-                    ui.separator();
-                    ui.label("Mod folder name");ui.text_edit_singleline(&mut self.mod_name);
-                    ui.checkbox(&mut self.include_template,"Start from Andres-First-Mod template (if installed)");
-                    ui.separator();
-                    ui.label("JSON file size cap (prompts to split)");
-                    egui::ComboBox::from_id_salt("json-size-cap").selected_text(self.json_cap.label()).show_ui(ui,|ui|{
-                        for cap in JsonCap::ALL { ui.selectable_value(&mut self.json_cap,cap,cap.label()); }
-                    });
-                    ui.small("Caps: 250 MB, 500 MB, 1 GB, 1.5 GB, 2 GB, 2.1 GB. Absolute maximum: 2.1 GB.");
-                    ui.add_space(6.0);
-                    ui.label("Max notes per split (millions)");
-                    ui.horizontal_wrapped(|ui| {
-                        for preset in [10, 25, 50, 75, 100] {
-                            if ui.selectable_label(
-                                self.max_notes_per_split_input.trim() == preset.to_string(),
-                                format!("{preset}M")
-                            ).clicked() {
-                                self.max_notes_per_split_input = preset.to_string();
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Custom (millions):");
-                        ui.add(egui::TextEdit::singleline(&mut self.max_notes_per_split_input)
-                            .desired_width(100.0).hint_text("10–100"));
-                    });
-                    ui.small("Choose a preset or enter 10–100; decimals are allowed (e.g. 12.5 = 12.5 million notes).");
-                    ui.small("Default: 100 million. A split can still happen earlier if the JSON size cap is reached.");
-                    ui.small("The export includes data JSON, song audio, and a Week JSON file.");
-                });
-            });
-            ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.heading("04  •  Song audio");
-                ui.horizontal(|ui| {
-                    if ui.button("＋ Select Inst.ogg (required)").clicked() { self.choose_audio(true); }
-                    if ui.button("＋ Select Vocals.ogg (optional)").clicked() { self.choose_audio(false); }
-                });
-                ui.label(format!("Instrumental: {}", self.inst_audio.as_ref().map(|p|p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("Not selected — required".into())));
-                ui.label(format!("Vocals: {}", self.vocals_audio.as_ref().map(|p|p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("Not selected — instrumental-only export".into())));
-                ui.small("Vocals are written as Voices.ogg, the filename expected by Psych Engine.");
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui|{
-                if ui.add_sized([240.0,42.0],egui::Button::new(egui::RichText::new("EXPORT MOD + WEEK JSON").strong())).clicked(){self.export();}
-                if ui.add_enabled(self.load_rx.is_none(), egui::Button::new("Clear MIDI selections")).clicked(){self.p1=None;self.p2=None;self.info1=None;self.info2=None;self.status="MIDI selections cleared.".into();self.error=false;}
-            });
-            ui.add_space(8.0);
-            ui.group(|ui|{
-                ui.heading(if self.error {"Console • Error"}else{"Console • Status"});
-                ui.label(egui::RichText::new(&self.status).color(if self.error{egui::Color32::from_rgb(255,110,130)}else{egui::Color32::from_rgb(130,220,170)}));
-            });
-            ui.add_space(4.0);
-            ui.small("Note: MIDI pitch mapping is an approximation; ordinary MIDI files don't contain the original FNF arrow-lane metadata.");
-            });
+        song.compressed_patterns.push(CompressedSpamPattern {
+            section_index,
+            start_ms,
+            row_step_ms,
+            rows,
+            density,
+            strength_rows,
+            note_count_per_lane,
+            lane_from,
+            lane_to,
         });
-        if self.split_prompt {
-            let (reason,estimated,hard_max)=self.pending_export.as_ref().map(|p| {
-                let size_limit_reached = p.estimated_bytes >= p.cap.bytes() || p.estimated_bytes >= MAX_JSON_BYTES;
-                let notes_limit_reached = p.notes.len() > p.max_notes_per_part;
-                let size_label = if p.cap.bytes() < MAX_JSON_BYTES { p.cap.label() } else { "2.1 GB maximum" };
-                let reason = match (size_limit_reached, notes_limit_reached) {
-                    (true, true) => format!("The chart reached the JSON-size limit and the {:.1} million-note split limit.", p.max_notes_per_part as f64 / 1_000_000.0),
-                    (true, false) => format!("Hey! You reached {size_label}."),
-                    (false, true) => format!("You reached the {:.1} million-note split limit.", p.max_notes_per_part as f64 / 1_000_000.0),
-                    (false, false) => "The chart reached an export limit.".to_string(),
-                };
-                (reason, p.estimated_bytes, p.estimated_bytes >= MAX_JSON_BYTES)
-            }).unwrap_or(("Export limit reached".to_string(),0,false));
-            let mut split_now=false;
-            let mut not_yet=false;
-            egui::Window::new("Export limit reached")
-                .collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
-                    ui.set_min_width(390.0);
-                    ui.label(egui::RichText::new(&reason).strong());
-                    ui.label("You can split the chart now, or try exporting it as one file.");
-                    ui.label("The hard JSON writing limit remains 2.1 GB.");
-                    ui.label(format!("Estimated chart JSON size: {}",pretty_bytes(estimated)));
-                    ui.add_space(4.0);
-                    if hard_max { ui.colored_label(egui::Color32::from_rgb(255,145,115),"No Later will try one file, but writing stops at the 2.1 GB maximum."); }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui|{
-                        if ui.add_sized([130.0,34.0],egui::Button::new(egui::RichText::new("Yes Split").strong())).clicked(){split_now=true;}
-                        if ui.add_sized([130.0,34.0],egui::Button::new("No Later")).clicked(){not_yet=true;}
-                    });
-                });
-            if split_now { self.resolve_split_prompt(true); }
-            else if not_yet { self.resolve_split_prompt(false); }
+    }
+
+    // Reading through EOF makes the Zstandard decoder verify the final frame,
+    // including its checksum when present, instead of stopping after the last field.
+    cursor.ensure_eof()?;
+    Ok(song)
+}
+
+fn load_binary(path: &Path) -> Result<SongData, String> {
+    let data = fs::read(path).map_err(|e| e.to_string())?; let mut c = BinCursor { data, pos: 0 };
+    let magic = c.string()?; if !["FNFEBIN1", "FNFEBIN2", "FNFEBIN3"].contains(&magic.as_str()) { return Err(format!("Unknown BIN chart format: {magic}")); }
+    let mut s = SongData::default(); s.song = c.string()?; s.bpm = c.f64()?.max(1.0); s.needs_voices = c.boolean()?; s.player1 = c.string()?; s.player2 = c.string()?;
+    if magic == "FNFEBIN2" || magic == "FNFEBIN3" { s.gf_version = c.string()?; }
+    s.speed = c.f64()?.max(0.1); if magic == "FNFEBIN3" { s.mania = (c.i32()?.max(2) as usize).clamp(2, 64); }
+    s.notes.clear(); let step_ms = 15_000.0 / s.bpm; let mut start_ms = 0.0;
+    while c.pos < c.data.len() {
+        let length = match c.i32() { Ok(v) => v, Err(_) => break };
+        let must_hit = c.boolean()?; let count = c.i64()?;
+        if length == 0 && count == 0 { break; }
+        if count < 0 || count > 100_000_000 { return Err("Invalid note count in BIN section".into()); }
+        let mut sec = Section { length_in_steps: length.max(1) as usize, must_hit_section: must_hit, notes: Vec::new() };
+        for _ in 0..count {
+            let global_time = c.f64()?; let lane = c.i32()?; let sustain = c.f64()?;
+            if lane >= 0 && (lane as usize) < s.mania { sec.notes.push(Note { time_ms: (global_time - start_ms).max(0.0), lane: lane as usize, sustain_ms: sustain.max(0.0) }); }
         }
+        start_ms += sec.length_in_steps as f64 * step_ms; s.notes.push(sec);
+    }
+    if s.notes.is_empty() { s.notes.push(Section::default()); } Ok(s)
+}
+
+#[cfg(test)]
+mod remove_count_decimal_tests {
+    use super::{decimal_cmp, decimal_subtract};
+
+    #[test]
+    fn subtracts_decimal_counts_without_integer_overflow() {
+        assert_eq!(decimal_subtract("1000", "1"), "999");
+        assert_eq!(decimal_subtract("100000000000000000000", "99999999999999999999"), "1");
+        assert_eq!(decimal_subtract("123456789", "123456789"), "0");
+    }
+
+    #[test]
+    fn compares_decimal_counts_by_length_then_digits() {
+        assert!(decimal_cmp("100000000000000000000", "99999999999999999999").is_gt());
+        assert!(decimal_cmp("123456", "123457").is_lt());
+        assert!(decimal_cmp("42", "42").is_eq());
     }
 }
-fn main()->eframe::Result<()> {
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1000.0,900.0]).with_min_inner_size([760.0,650.0]),..Default::default()};
-    eframe::run_native("MIDI to Psych Rust",options,Box::new(|_cc|Ok(Box::<App>::default())))
+
+#[cfg(test)]
+mod huge_count_tests {
+    use super::{decimal_add, decimal_ceil_mul_f64, decimal_mul_small, format_count_for_display, format_count_with_commas, normalize_count_input};
+
+    #[test]
+    fn count_display_uses_thousands_separators_for_small_and_huge_values() {
+        assert_eq!(normalize_count_input("1,000,000").unwrap(), "1000000");
+        assert_eq!(format_count_with_commas("0"), "0");
+        assert_eq!(format_count_with_commas("999"), "999");
+        assert_eq!(format_count_with_commas("1000"), "1,000");
+        assert_eq!(format_count_with_commas("1000000"), "1,000,000");
+        assert_eq!(format_count_with_commas("1234567890"), "1,234,567,890");
+        let huge = format_count_with_commas(&format!("1{}", "0".repeat(30)));
+        assert_eq!(huge, "1,000,000,000,000,000,000,000,000,000,000");
+        assert!(!huge.contains('e'));
+        assert_eq!(format_count_for_display(&format!("1{}", "0".repeat(10_000))), "1e10000");
+    }
+
+    #[test]
+    fn supports_densities_far_beyond_machine_integer_ranges() {
+        let count = normalize_count_input("1e308").unwrap();
+        assert_eq!(count.len(), 309);
+        assert_eq!(count, normalize_count_input("10^308").unwrap());
+        assert_eq!(count, normalize_count_input("10³⁰⁸").unwrap());
+        let much_larger = normalize_count_input("1e10000").unwrap();
+        assert_eq!(much_larger.len(), 10_001);
+        assert_eq!(much_larger, normalize_count_input("10^10000").unwrap());
+    }
+
+    #[test]
+    fn rejects_only_values_beyond_the_decimal_input_safety_bound() {
+        assert!(normalize_count_input("1e100001").is_err());
+        assert!(normalize_count_input("10^100001").is_err());
+        assert!(normalize_count_input("1.1e100000").is_err());
+    }
+
+    #[test]
+    fn exact_decimal_math_works_for_huge_counts() {
+        assert_eq!(decimal_mul_small("100000000000000000000", 64), "6400000000000000000000");
+        assert_eq!(decimal_add("99999999999999999999", "1"), "100000000000000000000");
+    }
+
+    #[test]
+    fn large_spam_counts_are_counted_without_f64_overflow() {
+        assert_eq!(decimal_ceil_mul_f64("100000000000000000000", 1.25), "125000000000000000000");
+        assert_eq!(decimal_ceil_mul_f64("100000000000000000000", 0.03125), "3125000000000000000");
+        assert_eq!(decimal_ceil_mul_f64("100000000000000000001", 0.5), "50000000000000000001");
+        assert_eq!(decimal_ceil_mul_f64("1", 4096.0), "4096");
+        assert_eq!(decimal_ceil_mul_f64(&format!("1{}", "0".repeat(308)), 4096.0), format!("4096{}", "0".repeat(308)));
+    }
+}
+
+#[cfg(test)]
+mod note_hit_tests {
+    use super::{note_hit_distance, Note};
+
+    #[test]
+    fn detects_notes_that_are_not_aligned_to_grid_rows() {
+        let note = Note { time_ms: 4.35 * 100.0, lane: 2, sustain_ms: 0.0 };
+        // The note head spans rows 4.35 through 5.35, not just row 4.
+        assert!(note_hit_distance(&note, 2, 5.0, 100.0).is_some());
+        assert!(note_hit_distance(&note, 2, 4.1, 100.0).is_none());
+        assert!(note_hit_distance(&note, 1, 5.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn sustain_tail_is_also_a_deletion_hit_area() {
+        let note = Note { time_ms: 4.25 * 100.0, lane: 3, sustain_ms: 250.0 };
+        assert!(note_hit_distance(&note, 3, 6.5, 100.0).is_some());
+        assert!(note_hit_distance(&note, 3, 7.0, 100.0).is_none());
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]).with_min_inner_size([950.0, 640.0]), ..Default::default() };
+    eframe::run_native("Rust Editor", options, Box::new(|cc| Ok(Box::new(ChartEditor::new(&cc.egui_ctx)))))
+}
+
+#[cfg(test)]
+mod stage_metadata_tests {
+    use super::{stage_from_json, stage_to_json, StageData};
+
+    #[test]
+    fn stage_metadata_round_trips_through_json() {
+        let stage = StageData {
+            name: "custom-night".into(),
+            directory: "mods/custom/stages".into(),
+            default_zoom: 0.82,
+            camera_speed: 1.35,
+            is_pixel_stage: true,
+            gf_x: 410.0,
+            gf_y: 145.0,
+            dad_x: 125.0,
+            dad_y: 95.0,
+            bf_x: 795.0,
+            bf_y: 115.0,
+        };
+        let encoded = stage_to_json(&stage);
+        let decoded = stage_from_json(&encoded, StageData::default());
+        assert_eq!(decoded, stage);
+    }
+
+    #[test]
+    fn missing_stage_fields_keep_safe_defaults() {
+        let decoded = stage_from_json(&serde_json::json!({"name":"custom"}), StageData::default());
+        assert_eq!(decoded.name, "custom");
+        assert_eq!(decoded.default_zoom, 0.9);
+        assert_eq!(decoded.camera_speed, 1.0);
+        assert_eq!(decoded.bf_x, 770.0);
+    }
+}
+
+
+#[cfg(test)]
+mod psych_lane_conversion_tests {
+    use super::{editor_lane_to_psych_lane, parse_chart_json, psych_lane_to_editor_lane};
+
+    #[test]
+    fn legacy_psych_import_flips_side_using_must_hit_section() {
+        // Legacy Psych: the section owner receives the lower half; the other side
+        // is represented by the upper half.
+        assert_eq!(psych_lane_to_editor_lane(0, false, 8, false), Some(0)); // opponent
+        assert_eq!(psych_lane_to_editor_lane(4, false, 8, false), Some(4)); // player
+        assert_eq!(psych_lane_to_editor_lane(0, true, 8, false), Some(4));  // player
+        assert_eq!(psych_lane_to_editor_lane(4, true, 8, false), Some(0));  // opponent
+        assert_eq!(psych_lane_to_editor_lane(7, true, 8, false), Some(3));
+    }
+
+    #[test]
+    fn psych_v1_import_uses_normalized_player_then_opponent_halves() {
+        // Psych v1: 0..3 are always BF and 4..7 are always Dad, independent
+        // of mustHitSection.
+        for must_hit in [false, true] {
+            assert_eq!(psych_lane_to_editor_lane(0, must_hit, 8, true), Some(4));
+            assert_eq!(psych_lane_to_editor_lane(3, must_hit, 8, true), Some(7));
+            assert_eq!(psych_lane_to_editor_lane(4, must_hit, 8, true), Some(0));
+            assert_eq!(psych_lane_to_editor_lane(7, must_hit, 8, true), Some(3));
+        }
+    }
+
+    #[test]
+    fn legacy_lane_export_and_import_are_reversible() {
+        for must_hit in [false, true] {
+            for lane in 0..8 {
+                let psych = editor_lane_to_psych_lane(lane, must_hit, 8).unwrap();
+                assert_eq!(psych_lane_to_editor_lane(psych, must_hit, 8, false), Some(lane));
+            }
+        }
+    }
+
+    #[test]
+    fn parses_psych_v1_chart_without_moving_player_notes_to_opponent() {
+        let json = r#"{
+          "song": {
+            "song": "side-test-v1",
+            "format": "psych_v1",
+            "bpm": 120,
+            "mania": 8,
+            "notes": [
+              {"lengthInSteps":16,"mustHitSection":false,"sectionNotes":[[0,0,0],[100,4,0]]},
+              {"lengthInSteps":16,"mustHitSection":true,"sectionNotes":[[2000,0,0],[2100,4,0]]}
+            ]
+          }
+        }"#;
+        let song = parse_chart_json(json).unwrap();
+        assert_eq!(song.notes[0].notes.iter().map(|n| n.lane).collect::<Vec<_>>(), vec![4, 0]);
+        assert_eq!(song.notes[1].notes.iter().map(|n| n.lane).collect::<Vec<_>>(), vec![4, 0]);
+    }
+
+    #[test]
+    fn parses_legacy_chart_using_section_ownership() {
+        let json = r#"{
+          "song": {
+            "song": "side-test-legacy",
+            "bpm": 120,
+            "mania": 8,
+            "notes": [
+              {"lengthInSteps":16,"mustHitSection":false,"sectionNotes":[[0,0,0],[100,4,0]]},
+              {"lengthInSteps":16,"mustHitSection":true,"sectionNotes":[[2000,0,0],[2100,4,0]]}
+            ]
+          }
+        }"#;
+        let song = parse_chart_json(json).unwrap();
+        assert_eq!(song.notes[0].notes.iter().map(|n| n.lane).collect::<Vec<_>>(), vec![0, 4]);
+        assert_eq!(song.notes[1].notes.iter().map(|n| n.lane).collect::<Vec<_>>(), vec![4, 0]);
+    }
 }

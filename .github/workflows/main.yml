@@ -1,79 +1,119 @@
-name: Build MIDI-To-Chart
+name: Rust Editor CI
 
 on:
   push:
+    branches: ["**"]
+    tags:
+      - "v0.0.1"
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  desktop:
-    name: Build (${{ matrix.name }})
+  build:
+    name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Windows
-            os: windows-latest
-            artifact: midi-to-chart-windows
-            binary: target/release/midi-to-psych-rust.exe
-          - name: Linux
-            os: ubuntu-latest
-            artifact: midi-to-chart-linux
-            binary: target/release/midi-to-psych-rust
-          - name: macOS
-            os: macos-latest
-            artifact: midi-to-chart-macos
-            binary: target/release/midi-to-psych-rust
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            artifact_name: rust-editor-0.0.1-linux-x86_64
+            package_name: rust-editor-0.0.1-linux-x86_64.tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            artifact_name: rust-editor-0.0.1-windows-x86_64
+            package_name: rust-editor-0.0.1-windows-x86_64.zip
+          - os: macos-latest
+            platform: macos-aarch64
+            artifact_name: rust-editor-0.0.1-macos-aarch64
+            package_name: rust-editor-0.0.1-macos-aarch64.tar.gz
+          - os: macos-15-intel
+            platform: macos-x86_64
+            artifact_name: rust-editor-0.0.1-macos-x86_64
+            package_name: rust-editor-0.0.1-macos-x86_64.tar.gz
+
+    env:
+      CARGO_TERM_COLOR: always
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Linux build dependencies
+      - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install --yes \
+            build-essential \
             pkg-config \
             libasound2-dev \
-            libdbus-1-dev \
-            libwayland-dev \
             libxkbcommon-dev \
-            libxkbcommon-x11-dev \
+            libwayland-dev \
             libx11-dev \
-            libx11-xcb-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb-cursor-dev \
-            libxcb-icccm4-dev \
-            libxcb-keysyms1-dev \
-            libxcb-randr0-dev \
-            libxcb-xinerama0-dev \
-            libxcb-xinput-dev \
-            libxcb-xkb-dev
+            libxrandr-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --verbose
 
-      - name: Upload release binary
-        uses: actions/upload-artifact@v4
+      - name: Package Linux/macOS binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C target/release -czf "dist/${{ matrix.package_name }}" rust-editor
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive `
+            -Path "target/release/rust-editor.exe" `
+            -DestinationPath "dist/${{ matrix.package_name }}" `
+            -Force
+
+      - name: Upload packaged build
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.binary }}
+          name: ${{ matrix.artifact_name }}
+          path: dist/*
           if-no-files-found: error
-          compression-level: 6
+          retention-days: 14
+
+  release:
+    name: Publish v0.0.1 release
+    if: github.ref == 'refs/tags/v0.0.1'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rust-editor-0.0.1-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v0.0.1 >/dev/null 2>&1; then
+            gh release upload v0.0.1 dist/* --clobber
+          else
+            gh release create v0.0.1 dist/* \
+              --title "Rust Editor v0.0.1" \
+              --generate-notes
+          fi
